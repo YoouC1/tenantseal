@@ -1,0 +1,14 @@
+namespace tenantseal_http
+
+/// Fires `concurrency` HTTP requests in parallel using Blood's native multi-core `std.tasks.par_map`.
+pub fn run_concurrent_burst(
+    req: HttpRequest,
+    concurrency: u64,
+) -> Vec<HttpResponse> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    let n: u64 = if concurrency == 0u64 { 1u64 } else { concurrency }
+    let reqs: Vec<HttpRequest> = []
+    for _ in 0u64..n {
+        reqs.push(req.clone())
+    }
+    std.tasks.par_map(reqs.view_of(), { r => send_request(r) })
+}

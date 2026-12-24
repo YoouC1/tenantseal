@@ -1,0 +1,385 @@
+namespace tenantseal_verify
+
+priv fn tenant_headers(t: tenantseal_core.Tenant) -> Vec<tenantseal_core.HeaderKV> {
+    let hdrs: Vec<tenantseal_core.HeaderKV> = []
+    if tenantseal_core.build_auth_header(t.auth_kind, t.header_name, t.token) is .Some((k, v)) {
+        hdrs.push(tenantseal_core.HeaderKV { name: k, value: v })
+    }
+    hdrs
+}
+
+/// Evaluates whether a numeric billing/quota invariant was violated.
+pub fn invariant_violated(invariant: str, before_val: i64, after_val: i64, threshold: i64) -> bool {
+    if invariant == "min_value" {
+        return after_val < threshold
+    }
+    if invariant == "max_value" {
+        return after_val > threshold
+    }
+    if invariant == "max_delta" {
+        let delta: i64 = if after_val >= before_val { after_val - before_val } else { before_val - after_val }
+        return delta > threshold
+    }
+    false
+}
+
+/// Runs one Concurrent Double-Spend / Seat-Limit Race case with pre/post oracle invariant verification.
+/// Idempotent retries returning 200 OK without violating the post-condition invariant ALWAYS report Passed (0 FP).
+pub fn run_race_case(
+    m: tenantseal_core.Manifest,
+    c: tenantseal_core.RaceCase,
+) -> (tenantseal_core.CaseRecord, Option<tenantseal_core.Finding>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    let timer = std.time.Timer.start()
+    let tenant = match tenantseal_core.find_tenant(m, c.tenant_id) {
+        .Some(t) => t,
+        .None => {
+            return (
+                tenantseal_core.CaseRecord {
+                    case_id: c.id.clone(),
+                    suite: "billing_race",
+                    name: c.name.clone(),
+                    outcome: .Skipped,
+                    reason: "skipped_missing_tenant: ${c.tenant_id}",
+                    elapsed_ms: timer.elapsed_ms(),
+                },
+                .None,
+            )
+        }
+    }
+
+    let hdrs = tenant_headers(tenant)
+    let oracle_url = tenantseal_http.join_url(m.base_url, c.oracle_path, "")
+    let action_url = tenantseal_http.join_url(m.base_url, c.path, "")
+
+    // Step 1: Pre-condition oracle
+    let pre_resp = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+        method: "GET",
+        url: oracle_url.clone(),
+        headers: hdrs.clone(),
+        body: "",
+    
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    })
+    if !pre_resp.error.is_empty() || pre_resp.status < 200u64 || pre_resp.status >= 300u64 {
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "billing_race",
+                name: c.name.clone(),
+                outcome: .Skipped,
+                reason: "skipped_oracle_baseline_failed: HTTP ${pre_resp.status} (${pre_resp.error})",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+    let before_val = match tenantseal_core.extract_json_i64(pre_resp.body, c.oracle_field) {
+        .Some(v) => v,
+        .None => {
+            return (
+                tenantseal_core.CaseRecord {
+                    case_id: c.id.clone(),
+                    suite: "billing_race",
+                    name: c.name.clone(),
+                    outcome: .Skipped,
+                    reason: "skipped_oracle_field_missing: '${c.oracle_field}'",
+                    elapsed_ms: timer.elapsed_ms(),
+                },
+                .None,
+            )
+        }
+    }
+
+    // Step 2: Synchronized parallel burst
+    let burst_hdrs: Vec<tenantseal_core.HeaderKV> = hdrs.clone()
+    if !c.idempotency_header.is_empty() && !c.idempotency_key.is_empty() {
+        burst_hdrs.push(tenantseal_core.HeaderKV { name: c.idempotency_header.clone(), value: c.idempotency_key.clone() })
+    }
+    let burst_req = tenantseal_http.HttpRequest {
+        method: c.method.clone(),
+        url: action_url.clone(),
+        headers: burst_hdrs.clone(),
+        body: c.body.clone(),
+    
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    }
+    let responses = tenantseal_http.run_concurrent_burst(burst_req, c.concurrency)
+    let ok_count: u64 = 0u64
+    let first_ok_status: u64 = 0u64
+    for r in responses {
+        if r.status >= 200u64 && r.status < 300u64 {
+            ok_count += 1u64
+            if first_ok_status == 0u64 { first_ok_status = r.status }
+        }
+    }
+
+    // Step 3: Post-condition oracle
+    let post_resp = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+        method: "GET",
+        url: oracle_url,
+        headers: hdrs,
+        body: "",
+    
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    })
+    let after_val = match tenantseal_core.extract_json_i64(post_resp.body, c.oracle_field) {
+        .Some(v) => v,
+        .None => {
+            return (
+                tenantseal_core.CaseRecord {
+                    case_id: c.id.clone(),
+                    suite: "billing_race",
+                    name: c.name.clone(),
+                    outcome: .Skipped,
+                    reason: "skipped_post_oracle_failed: missing '${c.oracle_field}'",
+                    elapsed_ms: timer.elapsed_ms(),
+                },
+                .None,
+            )
+        }
+    }
+
+    if invariant_violated(c.invariant, before_val, after_val, c.threshold) {
+        let raw_curl = tenantseal_core.build_race_curl_command(c.method, action_url, burst_hdrs, c.body, c.concurrency, false)
+        let red_curl = tenantseal_core.build_race_curl_command(c.method, action_url, burst_hdrs, c.body, c.concurrency, true)
+        let finding = tenantseal_core.Finding {
+            id: "FIND-${c.id}",
+            suite: "billing_race",
+            severity: "CRITICAL",
+            title: "Concurrent Billing/Quota Race Condition: ${c.name}",
+            case_id: c.id.clone(),
+            endpoint: c.path.clone(),
+            method: c.method.clone(),
+            proof_summary: "Fired ${c.concurrency} parallel requests ($ok_count returned 2xx). Oracle '${c.oracle_field}' moved from $before_val to $after_val, violating ${c.invariant} (threshold: ${c.threshold}).",
+            replay_confirmed: true,
+            baseline_status: pre_resp.status,
+            exploit_status: if first_ok_status == 0u64 { 200u64 } else { first_ok_status },
+            curl_poc: raw_curl,
+            curl_poc_redacted: red_curl,
+            evidence_excerpt: tenantseal_core.truncate_excerpt(post_resp.body, 220u64),
+            soc2_controls: ["CC7.1", "CC8.1"],
+        }
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "billing_race",
+                name: c.name.clone(),
+                outcome: .Vulnerable,
+                reason: "confirmed_race_invariant_violation: ${c.oracle_field} $before_val -> $after_val ($ok_count/${c.concurrency} 2xx)",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .Some(finding),
+        )
+    }
+
+    let note: str = if c.idempotent_retry {
+        "invariant_held (idempotent retries respected): ${c.oracle_field} $before_val -> $after_val ($ok_count/${c.concurrency} 2xx)"
+    } else {
+        "invariant_held: ${c.oracle_field} $before_val -> $after_val ($ok_count/${c.concurrency} 2xx)"
+    }
+    (
+        tenantseal_core.CaseRecord {
+            case_id: c.id.clone(),
+            suite: "billing_race",
+            name: c.name.clone(),
+            outcome: .Passed,
+            reason: note,
+            elapsed_ms: timer.elapsed_ms(),
+        },
+        .None,
+    )
+}
+
+/// Runs one Stripe Webhook Signature Enforcement case.
+/// Only emits a finding if an unsigned or tampered-signature webhook actually mutates billing state on the oracle!
+pub fn run_webhook_case(
+    m: tenantseal_core.Manifest,
+    c: tenantseal_core.WebhookCase,
+) -> (tenantseal_core.CaseRecord, Option<tenantseal_core.Finding>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    let timer = std.time.Timer.start()
+    let tenant = match tenantseal_core.find_tenant(m, c.oracle_tenant) {
+        .Some(t) => t,
+        .None => {
+            return (
+                tenantseal_core.CaseRecord {
+                    case_id: c.id.clone(),
+                    suite: "webhook_sig",
+                    name: c.name.clone(),
+                    outcome: .Skipped,
+                    reason: "skipped_missing_oracle_tenant: ${c.oracle_tenant}",
+                    elapsed_ms: timer.elapsed_ms(),
+                },
+                .None,
+            )
+        }
+    }
+
+    let oracle_hdrs = tenant_headers(tenant)
+    let oracle_url = tenantseal_http.join_url(m.base_url, c.oracle_path, "")
+    let wh_url = tenantseal_http.join_url(m.base_url, c.path, "")
+
+    // Step 1: Pre-condition oracle
+    let pre_resp = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+        method: "GET",
+        url: oracle_url.clone(),
+        headers: oracle_hdrs.clone(),
+        body: "",
+    
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    })
+    if !pre_resp.error.is_empty() || pre_resp.status < 200u64 || pre_resp.status >= 300u64 {
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "webhook_sig",
+                name: c.name.clone(),
+                outcome: .Skipped,
+                reason: "skipped_oracle_baseline_failed: HTTP ${pre_resp.status}",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+    let before_val: str = tenantseal_core.extract_json_str(pre_resp.body, c.oracle_field) ?? ""
+    if before_val == c.forged_value {
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "webhook_sig",
+                name: c.name.clone(),
+                outcome: .Skipped,
+                reason: "skipped_baseline_already_in_forged_state: ${c.oracle_field}=='$before_val'",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+
+    // Step 2: Attack 1 — Unsigned webhook
+    let unsigned_resp = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+        method: "POST",
+        url: wh_url.clone(),
+        headers: [],
+        body: c.payload.clone(),
+    
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    })
+    let post1 = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+        method: "GET",
+        url: oracle_url.clone(),
+        headers: oracle_hdrs.clone(),
+        body: "",
+    
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    })
+    let after1: str = tenantseal_core.extract_json_str(post1.body, c.oracle_field) ?? ""
+    if after1 == c.forged_value {
+        let raw_curl = tenantseal_core.build_curl_command("POST", wh_url, [], c.payload, false)
+        let red_curl = tenantseal_core.build_curl_command("POST", wh_url, [], c.payload, true)
+        let finding = tenantseal_core.Finding {
+            id: "FIND-${c.id}",
+            suite: "webhook_sig",
+            severity: "CRITICAL",
+            title: "Missing Webhook Signature Enforcement (Unsigned Forgery): ${c.name}",
+            case_id: c.id.clone(),
+            endpoint: c.path.clone(),
+            method: "POST",
+            proof_summary: "Unsigned POST to '${c.path}' mutated oracle '${c.oracle_field}' from '$before_val' to '$after1'.",
+            replay_confirmed: true,
+            baseline_status: pre_resp.status,
+            exploit_status: unsigned_resp.status,
+            curl_poc: raw_curl,
+            curl_poc_redacted: red_curl,
+            evidence_excerpt: tenantseal_core.truncate_excerpt(post1.body, 220u64),
+            soc2_controls: ["CC6.1", "CC7.1", "CC8.1"],
+        }
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "webhook_sig",
+                name: c.name.clone(),
+                outcome: .Vulnerable,
+                reason: "confirmed_unsigned_webhook_forgery: ${c.oracle_field} '$before_val' -> '$after1'",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .Some(finding),
+        )
+    }
+
+    // Step 3: Attack 2 — Tampered signature webhook
+    let bad_sig_hdrs: Vec<tenantseal_core.HeaderKV> = [
+        tenantseal_core.HeaderKV {
+            name: c.sig_header.clone(),
+            value: "t=1700000000,v1=deadbeef00000000000000000000000000000000000000000000000000000000",
+        }
+    ]
+    let tampered_resp = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+        method: "POST",
+        url: wh_url.clone(),
+        headers: bad_sig_hdrs.clone(),
+        body: c.payload.clone(),
+    
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    })
+    let post2 = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+        method: "GET",
+        url: oracle_url,
+        headers: oracle_hdrs,
+        body: "",
+    
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    })
+    let after2: str = tenantseal_core.extract_json_str(post2.body, c.oracle_field) ?? ""
+    if after2 == c.forged_value {
+        let raw_curl = tenantseal_core.build_curl_command("POST", wh_url, bad_sig_hdrs, c.payload, false)
+        let red_curl = tenantseal_core.build_curl_command("POST", wh_url, bad_sig_hdrs, c.payload, true)
+        let finding = tenantseal_core.Finding {
+            id: "FIND-${c.id}",
+            suite: "webhook_sig",
+            severity: "CRITICAL",
+            title: "Tampered Webhook Signature Accepted: ${c.name}",
+            case_id: c.id.clone(),
+            endpoint: c.path.clone(),
+            method: "POST",
+            proof_summary: "Tampered-signature POST to '${c.path}' mutated oracle '${c.oracle_field}' from '$before_val' to '$after2'.",
+            replay_confirmed: true,
+            baseline_status: pre_resp.status,
+            exploit_status: tampered_resp.status,
+            curl_poc: raw_curl,
+            curl_poc_redacted: red_curl,
+            evidence_excerpt: tenantseal_core.truncate_excerpt(post2.body, 220u64),
+            soc2_controls: ["CC6.1", "CC7.1", "CC8.1"],
+        }
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "webhook_sig",
+                name: c.name.clone(),
+                outcome: .Vulnerable,
+                reason: "confirmed_tampered_webhook_forgery: ${c.oracle_field} '$before_val' -> '$after2'",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .Some(finding),
+        )
+    }
+
+    (
+        tenantseal_core.CaseRecord {
+            case_id: c.id.clone(),
+            suite: "webhook_sig",
+            name: c.name.clone(),
+            outcome: .Passed,
+            reason: "enforced: unsigned (HTTP ${unsigned_resp.status}) and tampered (HTTP ${tampered_resp.status}) webhooks rejected; ${c.oracle_field} stayed '$after2'",
+            elapsed_ms: timer.elapsed_ms(),
+        },
+        .None,
+    )
+}

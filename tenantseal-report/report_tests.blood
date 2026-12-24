@@ -1,0 +1,32 @@
+namespace tenantseal_report
+
+test "render_json and render_markdown include coverage denominator and findings" {
+    let rep = tenantseal_core.AuditReport {
+        tool_version: "tenantseal 0.1.0",
+        target_name: "demo",
+        base_url: "http://127.0.0.1:18080",
+        timestamp_unix_s: 1700000000i64,
+        total_cases: 1u64,
+        tested: 1u64,
+        passed: 1u64,
+        vulnerable: 0u64,
+        skipped: 0u64,
+        records: [
+            tenantseal_core.CaseRecord {
+                case_id: "c1",
+                suite: "bola",
+                name: "project read",
+                outcome: .Passed,
+                reason: "isolated",
+                elapsed_ms: 4u64,
+            }
+        ],
+        findings: [],
+    }
+    let js = render_json(rep, true)
+    assert js.contains("\"tested\":1")
+    let md = render_markdown(rep, true)
+    assert md.contains("Honest Coverage Denominator")
+    let comp = render_compliance_json(rep)
+    assert comp.contains("Does NOT replace an annual third-party manual penetration test")
+}

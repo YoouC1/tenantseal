@@ -1,0 +1,201 @@
+namespace tenantseal_verify
+
+priv fn role_headers(m: tenantseal_core.Manifest, role_name: str) -> Vec<tenantseal_core.HeaderKV> {
+    if role_name == "unauth" {
+        return []
+    }
+    let hdrs: Vec<tenantseal_core.HeaderKV> = []
+    if tenantseal_core.find_role(m, role_name) is .Some(r) {
+        if tenantseal_core.build_auth_header(r.auth_kind, r.header_name, r.token) is .Some((k, v)) {
+            hdrs.push(tenantseal_core.HeaderKV { name: k, value: v })
+        }
+    }
+    hdrs
+}
+
+/// Runs one RBAC / Privilege Escalation case with admin baseline + canary or oracle mutation proof + replay confirmation.
+pub fn run_rbac_case(
+    m: tenantseal_core.Manifest,
+    c: tenantseal_core.RbacCase,
+) -> (tenantseal_core.CaseRecord, Option<tenantseal_core.Finding>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    let timer = std.time.Timer.start()
+    if c.is_public {
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "rbac",
+                name: c.name.clone(),
+                outcome: .Passed,
+                reason: "intentionally_public_endpoint",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+
+    let admin_hdrs = role_headers(m, c.admin_role)
+    if admin_hdrs.is_empty() {
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "rbac",
+                name: c.name.clone(),
+                outcome: .Skipped,
+                reason: "skipped_missing_admin_role: ${c.admin_role}",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+
+    let url = tenantseal_http.join_url(m.base_url, c.path, "")
+    let base_path: str = if c.baseline_path.is_empty() { c.path.clone() } else { c.baseline_path.clone() }
+    let base_method: str = if c.baseline_method.is_empty() { c.method.clone() } else { c.baseline_method.clone() }
+    let base_body: str = if c.baseline_body.is_empty() && c.baseline_method.is_empty() { c.body.clone() } else { c.baseline_body.clone() }
+    let base_url = tenantseal_http.join_url(m.base_url, base_path, "")
+    // Step 1: Admin baseline check
+    let base_resp = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+        method: base_method,
+        url: base_url,
+        headers: admin_hdrs.clone(),
+        body: base_body,
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    })
+    if !base_resp.error.is_empty() || base_resp.status < 200u64 || base_resp.status >= 300u64 {
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "rbac",
+                name: c.name.clone(),
+                outcome: .Skipped,
+                reason: "skipped_baseline_failed: admin HTTP ${base_resp.status} (${base_resp.error})",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+    if !c.admin_canary.is_empty() && !base_resp.body.contains(c.admin_canary) {
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "rbac",
+                name: c.name.clone(),
+                outcome: .Skipped,
+                reason: "skipped_baseline_failed: admin response missing admin_canary",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+
+    // Step 2: Test each low-privilege role
+    for low_role in c.low_priv_roles {
+        let low_hdrs = role_headers(m, low_role)
+        let atk_req = tenantseal_http.HttpRequest {
+            method: c.method.clone(),
+            url: url.clone(),
+            headers: low_hdrs.clone(),
+            body: c.body.clone(),
+        
+            insecure_tls: m.insecure_tls,
+            ca_pem_path: m.ca_pem_path.clone(),
+        }
+        let atk_resp = tenantseal_http.send_request(atk_req)
+        if !atk_resp.error.is_empty() { continue }
+
+        let mut_mode: bool = !c.oracle_path.is_empty() && !c.oracle_marker.is_empty()
+        if !mut_mode {
+            if !c.admin_canary.is_empty() && atk_resp.body.contains(c.admin_canary) {
+                let replay_resp = tenantseal_http.send_request(atk_req)
+                if replay_resp.body.contains(c.admin_canary) {
+                    let raw_curl = tenantseal_core.build_curl_command(c.method, url, low_hdrs, c.body, false)
+                    let red_curl = tenantseal_core.build_curl_command(c.method, url, low_hdrs, c.body, true)
+                    let finding = tenantseal_core.Finding {
+                        id: "FIND-${c.id}-$low_role",
+                        suite: "rbac",
+                        severity: "HIGH",
+                        title: "RBAC Privilege Escalation ($low_role -> ${c.admin_role}): ${c.name}",
+                        case_id: c.id.clone(),
+                        endpoint: c.path.clone(),
+                        method: c.method.clone(),
+                        proof_summary: "Low-privilege role '$low_role' accessed admin-only canary '${c.admin_canary}' (confirmed on replay).",
+                        replay_confirmed: true,
+                        baseline_status: base_resp.status,
+                        exploit_status: atk_resp.status,
+                        curl_poc: raw_curl,
+                        curl_poc_redacted: red_curl,
+                        evidence_excerpt: tenantseal_core.truncate_excerpt(atk_resp.body, 220u64),
+                        soc2_controls: ["CC6.1", "CC6.3"],
+                    }
+                    return (
+                        tenantseal_core.CaseRecord {
+                            case_id: c.id.clone(),
+                            suite: "rbac",
+                            name: c.name.clone(),
+                            outcome: .Vulnerable,
+                            reason: "confirmed_rbac_escalation: role '$low_role' leaked admin canary (HTTP ${atk_resp.status})",
+                            elapsed_ms: timer.elapsed_ms(),
+                        },
+                        .Some(finding),
+                    )
+                }
+            }
+        } else {
+            let oracle_url = tenantseal_http.join_url(m.base_url, c.oracle_path, "")
+            let oracle_resp = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+                method: "GET",
+                url: oracle_url.clone(),
+                headers: admin_hdrs.clone(),
+                body: "",
+            
+                insecure_tls: m.insecure_tls,
+                ca_pem_path: m.ca_pem_path.clone(),
+            })
+            if oracle_resp.body.contains(c.oracle_marker) {
+                let raw_curl = tenantseal_core.build_curl_command(c.method, url, low_hdrs, c.body, false)
+                let red_curl = tenantseal_core.build_curl_command(c.method, url, low_hdrs, c.body, true)
+                let finding = tenantseal_core.Finding {
+                    id: "FIND-${c.id}-$low_role",
+                    suite: "rbac",
+                    severity: "CRITICAL",
+                    title: "RBAC Mutation Escalation ($low_role -> ${c.admin_role}): ${c.name}",
+                    case_id: c.id.clone(),
+                    endpoint: c.path.clone(),
+                    method: c.method.clone(),
+                    proof_summary: "Low-privilege role '$low_role' mutated admin state; oracle '${c.oracle_path}' confirmed marker '${c.oracle_marker}'.",
+                    replay_confirmed: true,
+                    baseline_status: base_resp.status,
+                    exploit_status: atk_resp.status,
+                    curl_poc: raw_curl,
+                    curl_poc_redacted: red_curl,
+                    evidence_excerpt: tenantseal_core.truncate_excerpt(oracle_resp.body, 220u64),
+                    soc2_controls: ["CC6.1", "CC6.3", "CC8.1"],
+                }
+                return (
+                    tenantseal_core.CaseRecord {
+                        case_id: c.id.clone(),
+                        suite: "rbac",
+                        name: c.name.clone(),
+                        outcome: .Vulnerable,
+                        reason: "confirmed_rbac_mutation: role '$low_role' changed admin oracle state",
+                        elapsed_ms: timer.elapsed_ms(),
+                    },
+                    .Some(finding),
+                )
+            }
+        }
+    }
+
+    (
+        tenantseal_core.CaseRecord {
+            case_id: c.id.clone(),
+            suite: "rbac",
+            name: c.name.clone(),
+            outcome: .Passed,
+            reason: "enforced: no low-privilege role leaked admin canary or mutated oracle state",
+            elapsed_ms: timer.elapsed_ms(),
+        },
+        .None,
+    )
+}

@@ -1,0 +1,11 @@
+/// Native Blood 0.0.21 HTTP/1.1 + HTTPS/TLS client and synchronized concurrent burst runner.
+Package {
+    name: "tenantseal-http"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Scheduler, .Fs, .Process, .Random]
+    deps: [
+        Dep { name: "tenantseal-core", caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

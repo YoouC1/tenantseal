@@ -1,0 +1,541 @@
+namespace tenantseal_http
+
+pub struct HttpRequest {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<tenantseal_core.HeaderKV>,
+    pub body: str,
+    pub insecure_tls: bool = false,
+    pub ca_pem_path: str = "",
+}
+
+pub struct HttpResponse {
+    pub status: u64,
+    pub headers: Vec<tenantseal_core.HeaderKV>,
+    pub body: str,
+    pub elapsed_ms: u64,
+    pub error: str,
+}
+
+priv fn parse_u64_prefix(s: str) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch < 48u8 || ch > 57u8 { break }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+    }
+    acc
+}
+
+priv fn parse_hex_u64(s: str) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch >= 48u8 && ch <= 57u8 {
+            acc = acc * 16u64 + (ch - 48u8).to_u64()
+        } else if ch >= 65u8 && ch <= 70u8 {
+            acc = acc * 16u64 + (ch - 55u8).to_u64()
+        } else if ch >= 97u8 && ch <= 102u8 {
+            acc = acc * 16u64 + (ch - 87u8).to_u64()
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+pub fn decode_chunked(raw: str) -> str {
+    let out: str = ""
+    let pos: u64 = 0u64
+    let _: bool = loop (iter: u64 = 0u64) {
+        if iter > 4096u64 || pos >= raw.len() { break true }
+        let rem: str = raw[pos..].clone()
+        let crlf: u64 = rem.find("\r\n") ?? u64.MAX
+        if crlf == u64.MAX { break true }
+        let size_line: str = rem[0u64..crlf].clone()
+        let chunk_len: u64 = parse_hex_u64(size_line)
+        if chunk_len == 0u64 { break true }
+        let data_start: u64 = pos + crlf + 2u64
+        let data_end: u64 = data_start + chunk_len
+        if data_end > raw.len() {
+            out.push(raw[data_start..].clone())
+            break true
+        }
+        out.push(raw[data_start..data_end].clone())
+        pos = data_end + 2u64
+        continue(iter + 1u64)
+    }
+    out
+}
+
+pub fn parse_http_response(raw: str, elapsed_ms: u64) -> HttpResponse {
+    let sep: u64 = raw.find("\r\n\r\n") ?? u64.MAX
+    if sep == u64.MAX {
+        return HttpResponse {
+            status: 0u64,
+            headers: [],
+            body: raw.clone(),
+            elapsed_ms: elapsed_ms,
+            error: "malformed HTTP response (missing header/body separator)",
+        }
+    }
+    let head: str = raw[0u64..sep].clone()
+    let raw_body: str = raw[sep + 4u64..].clone()
+    let first_nl: u64 = head.find("\r\n") ?? head.len()
+    let status_line: str = head[0u64..first_nl].clone()
+    let sp1: u64 = status_line.find(" ") ?? u64.MAX
+    let status: u64 = if sp1 == u64.MAX {
+        0u64
+    } else {
+        parse_u64_prefix(status_line[sp1 + 1u64..].clone())
+    }
+    let headers: Vec<tenantseal_core.HeaderKV> = []
+    let is_chunked: bool = false
+    if first_nl + 2u64 < head.len() {
+        let rest_hdrs: str = head[first_nl + 2u64..].clone()
+        let _: bool = loop (iter: u64 = 0u64) {
+            if iter > 256u64 || rest_hdrs.is_empty() { break true }
+            let nl: u64 = rest_hdrs.find("\r\n") ?? u64.MAX
+            let line: str = if nl == u64.MAX { rest_hdrs.clone() } else { rest_hdrs[0u64..nl].clone() }
+            let col: u64 = line.find(":") ?? u64.MAX
+            if col != u64.MAX {
+                let hname: str = line[0u64..col].clone()
+                let hval_raw: str = line[col + 1u64..].clone()
+                let hval: str = hval_raw.trim().clone()
+                let lname: str = std.text.ascii_lower_str(hname)
+                let lval: str = std.text.ascii_lower_str(hval)
+                if lname == "transfer-encoding" && lval.contains("chunked") {
+                    is_chunked = true
+                }
+                headers.push(tenantseal_core.HeaderKV { name: hname, value: hval })
+            }
+            if nl == u64.MAX { break true }
+            rest_hdrs = rest_hdrs[nl + 2u64..].clone()
+            continue(iter + 1u64)
+        }
+    }
+    let body: str = if is_chunked { decode_chunked(raw_body) } else { raw_body }
+    HttpResponse {
+        status: status,
+        headers: headers,
+        body: body,
+        elapsed_ms: elapsed_ms,
+        error: "",
+    }
+}
+
+priv fn resolve_socket_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let direct: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if direct is .Some(a) { return .Some(a) }
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    let ips: Vec<str> = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        err => {
+            let _ = err
+            []
+        }
+    }
+    for ip in ips {
+        let a: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.SocketAddr.parse_ip(ip, port)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        if a is .Some(addr) { return .Some(addr) }
+    }
+    .None
+}
+
+priv fn build_wire(req: HttpRequest, parsed: ParsedUrl) -> str {
+    let wire: str = "${req.method} ${parsed.path_and_query} HTTP/1.1\r\n"
+    wire.push("Host: ${parsed.host}:${parsed.port}\r\n")
+    wire.push("User-Agent: tenantseal/0.1.0\r\n")
+    wire.push("Accept: */*\r\n")
+    wire.push("Connection: close\r\n")
+    let has_ct: bool = false
+    for h in req.headers {
+        if std.text.ascii_lower_str(h.name) == "content-type" {
+            has_ct = true
+        }
+        wire.push("${h.name}: ${h.value}\r\n")
+    }
+    if !req.body.is_empty() {
+        if !has_ct {
+            wire.push("Content-Type: application/json\r\n")
+        }
+        wire.push("Content-Length: ${req.body.len()}\r\n")
+    } else if req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
+        wire.push("Content-Length: 0\r\n")
+    }
+    wire.push("\r\n")
+    if !req.body.is_empty() {
+        wire.push(req.body)
+    }
+    wire
+}
+
+priv fn send_plain_http(req: HttpRequest, parsed: ParsedUrl, conn: std.os.Fd, timer: std.time.Timer, elapsed_ms: u64) -> HttpResponse needs { std.sys.Net, std.sys.Clock } {
+    let wire: str = build_wire(req, parsed)
+    let raw_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_bytes.push_str(wire)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let io_err: str = try {
+        std.sys.Net.send(conn, raw_bytes.view_of())?
+        let _: bool = loop (iter: u64 = 0u64) {
+            if iter > 4096u64 { break true }
+            let n: u64 = std.sys.Net.recv_upto(conn, mut rx, 16384u64)?
+            if n == 0u64 { break true }
+            continue(iter + 1u64)
+        }
+        ""
+    } catch {
+        std.sys.IoError { .. } => "TCP/HTTP I/O error connecting to ${parsed.host}:${parsed.port}"
+    }
+    let elapsed: u64 = if elapsed_ms == 0u64 { timer.elapsed_ms() } else { elapsed_ms }
+    if !io_err.is_empty() && rx.len() == 0u64 {
+        return HttpResponse {
+            status: 0u64,
+            headers: [],
+            body: "",
+            elapsed_ms: elapsed,
+            error: io_err,
+        }
+    }
+    let raw_text: str = rx.to_str() catch {
+        std.Malformed { .. } => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: elapsed,
+                error: "HTTP response body is not valid UTF-8",
+            }
+        }
+    }
+    parse_http_response(raw_text, elapsed)
+}
+
+priv fn build_tls_config(parsed: ParsedUrl, ca_pem_path: str) -> Option<tls.ClientConfig> needs { std.sys.Fs, std.sys.TlsRoots } {
+    let roots: tls.TrustStore = if !ca_pem_path.is_empty() {
+        let pem: str = try {
+            std.sys.Fs.read_text(ca_pem_path)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        let pem_bytes = std.bytes.Bytes.new()
+        pem_bytes.push_str(pem)
+        let store: tls.TrustStore = try {
+            tls.TrustStore.from_pem(pem_bytes.view_of())?
+        } catch {
+            err => {
+                let _ = err
+                return .None
+            }
+        }
+        store
+    } else {
+        let store: tls.TrustStore = try {
+            tls.TrustStore.system()?
+        } catch {
+            err => {
+                let _ = err
+                return .None
+            }
+        }
+        store
+    }
+    let server_name: tls.ServerName = try {
+        tls.ServerName.parse(parsed.host)?
+    } catch {
+        tls.BadServerName { .. } => return .None
+    }
+    .Some(tls.ClientConfig {
+        server_name: server_name,
+        roots: roots,
+        alpn: ["http/1.1"],
+    })
+}
+
+priv fn random_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => return .None
+    }
+    if raw.len() != 32u64 { return .None }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0u64..32u64 { seed[i] = raw[i] }
+    .Some(seed)
+}
+
+priv fn send_https_native(req: HttpRequest, parsed: ParsedUrl, timer: std.time.Timer) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    let cfg = match build_tls_config(parsed, req.ca_pem_path) {
+        .Some(c) => c,
+        .None => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: timer.elapsed_ms(),
+                error: "TLS configuration/trust-store error for host ${parsed.host}".clone(),
+            }
+        }
+    }
+    let addr = match resolve_socket_addr(parsed.host, parsed.port) {
+        .Some(a) => a,
+        .None => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: timer.elapsed_ms(),
+                error: "failed to resolve host: ${parsed.host}".clone(),
+            }
+        }
+    }
+    let seed = match random_seed() {
+        .Some(s) => s,
+        .None => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: timer.elapsed_ms(),
+                error: "failed to generate TLS handshake nonce",
+            }
+        }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: timer.elapsed_ms(),
+                error: "TCP connect failed to ${parsed.host}:${parsed.port}".clone(),
+            }
+        }
+    }
+    let nonblock: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nonblock {
+        std.sys.Net.close_quiet(move fd)
+        return HttpResponse {
+            status: 0u64,
+            headers: [],
+            body: "",
+            elapsed_ms: timer.elapsed_ms(),
+            error: "failed to set TLS socket non-blocking",
+        }
+    }
+    let hs_start = tls.io.Handshake.client(move cfg, move fd, seed, std.sys.Clock.wall(), std.sys.Clock.now() / 1_000_000u64, 10000u64)
+    let hs_fail: str = "timed out"
+    let opened: Option<tls.io.Stream> = loop (hs: tls.io.Handshake = hs_start, left: u64 = 10000u64) {
+        if left == 0u64 {
+            hs.close()
+            hs_fail = "timed out"
+            break .None
+        }
+        let drive: tls.io.Drive = try {
+            hs.advance()?
+        } catch {
+            err => {
+                hs_fail = std.text.show(err)
+                break .None
+            }
+        }
+        match move drive {
+            tls.io.Drive.Open { stream } => break .Some(stream),
+            tls.io.Drive.Waiting { hs: waiting } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(waiting, left - 1u64)
+            }
+        }
+    }
+    let stream0 = match opened {
+        .Some(s) => s,
+        .None => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: timer.elapsed_ms(),
+                error: "TLS handshake failed for ${parsed.host}:${parsed.port} ($hs_fail)".clone(),
+            }
+        }
+    }
+    let wire: str = build_wire(req, parsed)
+    let out_vec: Vec<u8> = std.bytes.of_str(wire)
+    let sent_stream = loop (st: tls.io.Stream = stream0, off: u64 = 0u64, tries: u64 = 0u64) {
+        if off >= out_vec.len() || tries > 10000u64 { break st }
+        let (next, flow) = st.write(out_vec.view_of()[off..])
+        match flow {
+            tls.io.Flow.Moved { n } => continue(next, off + n, tries + 1u64),
+            tls.io.Flow.Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, off, tries + 1u64)
+            }
+            tls.io.Flow.Ended => break next,
+            tls.io.Flow.Failed { .. } => break next,
+        }
+    }
+    let plain = std.bytes.Bytes.new()
+    let read_stream = loop (st: tls.io.Stream = sent_stream, idle: u64 = 0u64) {
+        let (next, flow) = st.read(mut plain)
+        match flow {
+            tls.io.Flow.Moved { .. } => continue(next, 0u64),
+            tls.io.Flow.Blocked => {
+                if idle > 5000u64 { break next }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, idle + 1u64)
+            }
+            tls.io.Flow.Ended => break next,
+            tls.io.Flow.Failed { .. } => break next,
+        }
+    }
+    read_stream.close()
+    let raw_text: str = plain.to_str() catch {
+        std.Malformed { .. } => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: timer.elapsed_ms(),
+                error: "TLS response body is not valid UTF-8",
+            }
+        }
+    }
+    if raw_text.is_empty() {
+        return HttpResponse {
+            status: 0u64,
+            headers: [],
+            body: "",
+            elapsed_ms: timer.elapsed_ms(),
+            error: "TLS response empty or truncated from ${parsed.host}:${parsed.port}".clone(),
+        }
+    }
+    parse_http_response(raw_text, timer.elapsed_ms())
+}
+
+priv fn send_https_insecure(req: HttpRequest, parsed: ParsedUrl, url: str, timer: std.time.Timer) -> HttpResponse needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, "-k")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, req.method)
+    let has_ct: bool = false
+    for h in req.headers {
+        if std.text.ascii_lower_str(h.name) == "content-type" {
+            has_ct = true
+        }
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "${h.name}: ${h.value}")
+    }
+    if !req.body.is_empty() {
+        if !has_ct {
+            std.sys.arg(mut cmd, "-H")
+            std.sys.arg(mut cmd, "Content-Type: application/json")
+        }
+        std.sys.arg(mut cmd, "--data-raw")
+        std.sys.arg(mut cmd, req.body)
+    }
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, 20_000_000_000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: timer.elapsed_ms(),
+                error: "HTTPS insecure fallback could not execute curl for ${parsed.host}".clone(),
+            }
+        }
+    }
+    if out.stdout.is_empty() {
+        return HttpResponse {
+            status: 0u64,
+            headers: [],
+            body: "",
+            elapsed_ms: timer.elapsed_ms(),
+            error: "HTTPS insecure fallback failed for ${parsed.host}:${parsed.port}".clone(),
+        }
+    }
+    parse_http_response(out.stdout, timer.elapsed_ms())
+}
+
+pub fn send_request(req: HttpRequest) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    let timer = std.time.Timer.start()
+    let parsed = parse_url(req.url) catch {
+        UrlError { message } => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: timer.elapsed_ms(),
+                error: message,
+            }
+        }
+    }
+    if parsed.tls && req.insecure_tls {
+        return send_https_insecure(req, parsed, req.url, timer)
+    }
+    let addr_opt = resolve_socket_addr(parsed.host, parsed.port)
+    let addr = match addr_opt {
+        .Some(a) => a,
+        .None => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: timer.elapsed_ms(),
+                error: "failed to resolve host: ${parsed.host}".clone(),
+            }
+        }
+    }
+    if parsed.tls {
+        return send_https_native(req, parsed, timer)
+    }
+    let raw_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wire: str = build_wire(req, parsed)
+    raw_bytes.push_str(wire)
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(addr, .None)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let fd = match fd_opt {
+        .Some(f) => f,
+        .None => {
+            return HttpResponse {
+                status: 0u64,
+                headers: [],
+                body: "",
+                elapsed_ms: timer.elapsed_ms(),
+                error: "TCP/HTTP I/O error connecting to ${parsed.host}:${parsed.port}".clone(),
+            }
+        }
+    }
+    let resp = send_plain_http(req, parsed, fd, timer, 0u64)
+    std.sys.Net.close_quiet(move fd)
+    resp
+}

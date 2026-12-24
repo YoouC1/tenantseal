@@ -1,0 +1,430 @@
+namespace tenantseal_core
+
+/// Authentication credential for a tenant.
+pub struct Tenant {
+    pub id: str,
+    pub auth_kind: str,
+    pub header_name: str,
+    pub token: str,
+    pub canary: str,
+}
+
+pub struct RoleCred {
+    pub role: str,
+    pub tenant_id: str,
+    pub auth_kind: str,
+    pub header_name: str,
+    pub token: str,
+}
+
+pub struct BolaCase {
+    pub id: str,
+    pub name: str,
+    pub method: str,
+    pub path: str,
+    pub owner_tenant: str,
+    pub attacker_tenant: str,
+    pub resource_id: str,
+    pub query: str,
+    pub body: str,
+    pub baseline_body: str,
+    pub baseline_method: str,
+    pub baseline_path: str,
+    pub expected_canary: str,
+    pub mutation_marker: str,
+    pub is_public: bool,
+    pub is_shared: bool,
+}
+
+pub struct RbacCase {
+    pub id: str,
+    pub name: str,
+    pub method: str,
+    pub path: str,
+    pub body: str,
+    pub baseline_method: str,
+    pub baseline_path: str,
+    pub baseline_body: str,
+    pub admin_role: str,
+    pub low_priv_roles: Vec<str>,
+    pub admin_canary: str,
+    pub oracle_path: str,
+    pub oracle_marker: str,
+    pub is_public: bool,
+}
+
+pub struct RaceCase {
+    pub id: str,
+    pub name: str,
+    pub method: str,
+    pub path: str,
+    pub body: str,
+    pub tenant_id: str,
+    pub concurrency: u64,
+    pub oracle_path: str,
+    pub oracle_field: str,
+    pub invariant: str,
+    pub threshold: i64,
+    pub idempotent_retry: bool,
+    pub idempotency_header: str,
+    pub idempotency_key: str,
+}
+
+pub struct WebhookCase {
+    pub id: str,
+    pub name: str,
+    pub path: str,
+    pub payload: str,
+    pub sig_header: str,
+    pub oracle_path: str,
+    pub oracle_tenant: str,
+    pub oracle_field: str,
+    pub forged_value: str,
+    pub expected_baseline: str,
+}
+
+pub struct Manifest {
+    pub name: str,
+    pub base_url: str,
+    pub insecure_tls: bool,
+    pub ca_pem_path: str,
+    pub tenants: Vec<Tenant>,
+    pub roles: Vec<RoleCred>,
+    pub bola_cases: Vec<BolaCase>,
+    pub rbac_cases: Vec<RbacCase>,
+    pub race_cases: Vec<RaceCase>,
+    pub webhook_cases: Vec<WebhookCase>,
+}
+
+pub struct ManifestError {
+    pub message: str,
+}
+
+pub fn find_tenant(m: Manifest, id: str) -> Option<Tenant> {
+    for t in m.tenants {
+        if t.id == id {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub fn find_role(m: Manifest, role: str) -> Option<RoleCred> {
+    for r in m.roles {
+        if r.role == role {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+pub fn replace_all(input: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() { return input.clone() }
+    let out: str = ""
+    let rest: str = input.clone()
+    let _: bool = loop (iter: u64 = 0u64) {
+        if iter > 1024u64 {
+            out.push(rest)
+            break true
+        }
+        let pos: u64 = rest.find(needle) ?? u64.MAX
+        if pos == u64.MAX {
+            out.push(rest)
+            break true
+        }
+        out.push(rest[0u64..pos].clone())
+        out.push(replacement)
+        let next_start: u64 = pos + needle.len()
+        rest = rest[next_start..].clone()
+        continue(iter + 1u64)
+    }
+    out
+}
+
+pub fn build_auth_header(auth_kind: str, header_name: str, token: str) -> Option<(str, str)> {
+    if auth_kind == "none" || token.is_empty() {
+        return .None
+    }
+    if auth_kind == "bearer" {
+        let h: str = if header_name.is_empty() { "Authorization" } else { header_name.clone() }
+        return .Some((h, "Bearer $token"))
+    }
+    if auth_kind == "cookie" {
+        let h: str = if header_name.is_empty() { "Cookie" } else { header_name.clone() }
+        return .Some((h, token.clone()))
+    }
+    let h: str = if header_name.is_empty() { "X-API-Key" } else { header_name.clone() }
+    .Some((h, token.clone()))
+}
+
+priv fn parse_str_array(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let cur = c
+    while cur.next_elem()? is .Some(el) {
+        out.push(el.as_str()?)
+    }
+    out
+}
+
+priv fn parse_tenant(c: std.json.Cursor) -> Tenant fails { std.json.Bad } {
+    Tenant {
+        id: c.str_or("id", "")?,
+        auth_kind: c.str_or("auth_kind", "bearer")?,
+        header_name: c.str_or("header_name", "")?,
+        token: c.str_or("token", "")?,
+        canary: c.str_or("canary", "")?,
+    }
+}
+
+priv fn parse_role(c: std.json.Cursor) -> RoleCred fails { std.json.Bad } {
+    RoleCred {
+        role: c.str_or("role", "")?,
+        tenant_id: c.str_or("tenant_id", "")?,
+        auth_kind: c.str_or("auth_kind", "bearer")?,
+        header_name: c.str_or("header_name", "")?,
+        token: c.str_or("token", "")?,
+    }
+}
+
+priv fn parse_bola(c: std.json.Cursor) -> BolaCase fails { std.json.Bad } {
+    let path: str = c.str_or("path", "")?
+    BolaCase {
+        id: c.str_or("id", "")?,
+        name: c.str_or("name", "")?,
+        method: c.str_or("method", "GET")?,
+        path: path.clone(),
+        owner_tenant: c.str_or("owner_tenant", "tenant_a")?,
+        attacker_tenant: c.str_or("attacker_tenant", "tenant_b")?,
+        resource_id: c.str_or("resource_id", "")?,
+        query: c.str_or("query", "")?,
+        body: c.str_or("body", "")?,
+        baseline_body: c.str_or("baseline_body", "")?,
+        baseline_method: c.str_or("baseline_method", "GET")?,
+        baseline_path: c.str_or("baseline_path", path)?,
+        expected_canary: c.str_or("expected_canary", "")?,
+        mutation_marker: c.str_or("mutation_marker", "")?,
+        is_public: c.bool_or("public", false)?,
+        is_shared: c.bool_or("shared", false)?,
+    }
+}
+
+priv fn parse_rbac(c: std.json.Cursor) -> RbacCase fails { std.json.Bad } {
+    let low_roles: Vec<str> = match c.opt_field("low_priv_roles")? {
+        .Some(arr) => parse_str_array(arr)?,
+        .None => [],
+    }
+    RbacCase {
+        id: c.str_or("id", "")?,
+        name: c.str_or("name", "")?,
+        method: c.str_or("method", "GET")?,
+        path: c.str_or("path", "")?,
+        body: c.str_or("body", "")?,
+        baseline_method: c.str_or("baseline_method", "")?,
+        baseline_path: c.str_or("baseline_path", "")?,
+        baseline_body: c.str_or("baseline_body", "")?,
+        admin_role: c.str_or("admin_role", "admin")?,
+        low_priv_roles: low_roles,
+        admin_canary: c.str_or("admin_canary", "")?,
+        oracle_path: c.str_or("oracle_path", "")?,
+        oracle_marker: c.str_or("oracle_marker", "")?,
+        is_public: c.bool_or("public", false)?,
+    }
+}
+
+priv fn parse_race(c: std.json.Cursor) -> RaceCase fails { std.json.Bad } {
+    RaceCase {
+        id: c.str_or("id", "")?,
+        name: c.str_or("name", "")?,
+        method: c.str_or("method", "POST")?,
+        path: c.str_or("path", "")?,
+        body: c.str_or("body", "{}")?,
+        tenant_id: c.str_or("tenant_id", "tenant_a")?,
+        concurrency: c.u64_or("concurrency", 10u64)?,
+        oracle_path: c.str_or("oracle_path", "")?,
+        oracle_field: c.str_or("oracle_field", "")?,
+        invariant: c.str_or("invariant", "min_value")?,
+        threshold: c.i64_or("threshold", 0i64)?,
+        idempotent_retry: c.bool_or("idempotent_retry", false)?,
+        idempotency_header: c.str_or("idempotency_header", "")?,
+        idempotency_key: c.str_or("idempotency_key", "")?,
+    }
+}
+
+priv fn parse_webhook(c: std.json.Cursor) -> WebhookCase fails { std.json.Bad } {
+    WebhookCase {
+        id: c.str_or("id", "")?,
+        name: c.str_or("name", "")?,
+        path: c.str_or("path", "")?,
+        payload: c.str_or("payload", "{}")?,
+        sig_header: c.str_or("sig_header", "Stripe-Signature")?,
+        oracle_path: c.str_or("oracle_path", "")?,
+        oracle_tenant: c.str_or("oracle_tenant", "tenant_a")?,
+        oracle_field: c.str_or("oracle_field", "plan")?,
+        forged_value: c.str_or("forged_value", "enterprise")?,
+        expected_baseline: c.str_or("expected_baseline", "starter")?,
+    }
+}
+
+pub fn parse_manifest_json(src: str) -> Manifest fails { ManifestError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(src)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let m: Manifest = try {
+        let name = root.str_or("name", "unnamed-target")?
+        let base_url = root.str_or("base_url", "")?
+        let insecure_tls = root.bool_or("insecure_tls", false)?
+        let ca_pem_path = root.str_or("tls_ca_pem_path", "")?
+        let _ = base_url.len()
+        let tenants: Vec<Tenant> = []
+        if root.opt_field("tenants")? is .Some(arr) {
+            let cur = arr
+            while cur.next_elem()? is .Some(el) {
+                tenants.push(parse_tenant(el)?)
+            }
+        }
+        let roles: Vec<RoleCred> = []
+        if root.opt_field("roles")? is .Some(arr) {
+            let cur = arr
+            while cur.next_elem()? is .Some(el) {
+                roles.push(parse_role(el)?)
+            }
+        }
+        let bola_cases: Vec<BolaCase> = []
+        if root.opt_field("bola_cases")? is .Some(arr) {
+            let cur = arr
+            while cur.next_elem()? is .Some(el) {
+                bola_cases.push(parse_bola(el)?)
+            }
+        }
+        let rbac_cases: Vec<RbacCase> = []
+        if root.opt_field("rbac_cases")? is .Some(arr) {
+            let cur = arr
+            while cur.next_elem()? is .Some(el) {
+                rbac_cases.push(parse_rbac(el)?)
+            }
+        }
+        let race_cases: Vec<RaceCase> = []
+        if root.opt_field("race_cases")? is .Some(arr) {
+            let cur = arr
+            while cur.next_elem()? is .Some(el) {
+                race_cases.push(parse_race(el)?)
+            }
+        }
+        let webhook_cases: Vec<WebhookCase> = []
+        if root.opt_field("webhook_cases")? is .Some(arr) {
+            let cur = arr
+            while cur.next_elem()? is .Some(el) {
+                webhook_cases.push(parse_webhook(el)?)
+            }
+        }
+        Manifest {
+            name: name,
+            base_url: base_url,
+            insecure_tls: insecure_tls,
+            ca_pem_path: ca_pem_path,
+            tenants: tenants,
+            roles: roles,
+            bola_cases: bola_cases,
+            rbac_cases: rbac_cases,
+            race_cases: race_cases,
+            webhook_cases: webhook_cases,
+        }
+    } catch {
+        std.json.Bad { .. } => fail ManifestError { message: "invalid JSON in manifest" }
+    }
+    if m.base_url.is_empty() {
+        fail ManifestError { message: "manifest missing required field 'base_url'" }
+    }
+    m
+}
+
+priv enum JsonScalar {
+    Int(i64),
+    Str(str),
+}
+
+priv fn segment_is_index(seg: str) -> bool {
+    if seg.is_empty() { return false }
+    for i in 0u64..seg.len() {
+        let ch: u8 = seg.byte(i)
+        if ch < 48u8 || ch > 57u8 { return false }
+    }
+    true
+}
+
+priv fn scalar_from_cursor(cur: std.json.Cursor) -> Option<JsonScalar> {
+    let as_int: Option<i64> = try {
+        .Some(cur.as_i64()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if as_int is .Some(v) { return .Some(JsonScalar.Int(v)) }
+    let as_string: Option<str> = try {
+        .Some(cur.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    match as_string {
+        .Some(v) => .Some(JsonScalar.Str(v)),
+        .None => .None,
+    }
+}
+
+/// Recursively walks object keys and numeric array indexes without reassigning a borrowed cursor.
+priv fn extract_at_path(cur: std.json.Cursor, segs: [str], pos: u64) -> Option<JsonScalar> {
+    if pos >= segs.len {
+        return scalar_from_cursor(cur)
+    }
+    let seg: str = segs[pos]
+    if seg.is_empty() { return .None }
+    if segment_is_index(seg) {
+        let idx: u64 = try {
+            std.num.parse_u64(seg)?
+        } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        let next: std.json.Cursor = try {
+            cur.index(idx)?
+        } catch {
+            std.json.Bad { .. } => return .None
+        }
+        return extract_at_path(next, segs, pos + 1u64)
+    }
+    let next_opt: Option<std.json.Cursor> = try {
+        cur.get_field(seg)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    match next_opt {
+        .Some(next) => extract_at_path(next, segs, pos + 1u64),
+        .None => .None,
+    }
+}
+
+/// Traverses a dot-separated path (object keys and numeric array indexes) and returns an owned scalar.
+/// Strictly type-checks: only JSON integers become Int and only JSON strings become Str.
+priv fn extract_json_scalar(body: str, path: str) -> Option<JsonScalar> {
+    if path.is_empty() { return .None }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let segments: Vec<str> = path.split(".")
+    extract_at_path(root, segments.view_of(), 0u64)
+}
+
+/// Extract an integer at a dot/array path from a JSON response body (strict i64 type check).
+pub fn extract_json_i64(body: str, field: str) -> Option<i64> {
+    match extract_json_scalar(body, field) {
+        .Some(JsonScalar.Int(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Extract a string at a dot/array path from a JSON response body (strict str type check).
+pub fn extract_json_str(body: str, field: str) -> Option<str> {
+    match extract_json_scalar(body, field) {
+        .Some(JsonScalar.Str(v)) => .Some(v),
+        _ => .None,
+    }
+}

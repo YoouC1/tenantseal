@@ -1,0 +1,46 @@
+namespace tenantseal_http
+
+test "parse_url handles host port path and query" {
+    let u = parse_url("http://127.0.0.1:18080/api/projects/p1?foo=bar") catch {
+        UrlError { .. } => { assert false; return }
+    }
+    assert u.host == "127.0.0.1"
+    assert u.port == 18080u16
+    assert u.path_and_query == "/api/projects/p1?foo=bar"
+}
+
+test "join_url normalizes slashes and query strings" {
+    assert join_url("http://127.0.0.1:8080/", "/api/x", "a=1") == "http://127.0.0.1:8080/api/x?a=1"
+    assert join_url("http://127.0.0.1:8080", "api/x", "") == "http://127.0.0.1:8080/api/x"
+}
+
+test "parse_http_response decodes status headers and chunked body" {
+    let raw: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let resp = parse_http_response(raw, 12u64)
+    assert resp.status == 200u64
+    assert resp.body == "hello world"
+    assert resp.elapsed_ms == 12u64
+    assert resp.error.is_empty()
+}
+
+test "parse_url supports https default port explicit port and scheme" {
+    let u = parse_url("https://staging.example.test/api/v1/items?x=1") catch {
+        UrlError { .. } => { assert false; return }
+    }
+    assert u.tls
+    assert u.host == "staging.example.test"
+    assert u.port == 443u16
+    assert u.path_and_query == "/api/v1/items?x=1"
+
+    let p = parse_url("https://127.0.0.1:18443/health") catch {
+        UrlError { .. } => { assert false; return }
+    }
+    assert p.tls
+    assert p.port == 18443u16
+
+    let h = parse_url("http://127.0.0.1:18080/x") catch {
+        UrlError { .. } => { assert false; return }
+    }
+    assert !h.tls
+    assert h.port == 18080u16
+}

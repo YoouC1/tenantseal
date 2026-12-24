@@ -1,0 +1,10 @@
+namespace tenantseal_verify
+
+test "invariant_violated enforces min_value max_value and max_delta deterministically" {
+    assert invariant_violated("min_value", 1i64, -1i64, 0i64)
+    assert !invariant_violated("min_value", 1i64, 0i64, 0i64)
+    assert invariant_violated("max_value", 0i64, 3i64, 1i64)
+    assert !invariant_violated("max_value", 0i64, 1i64, 1i64)
+    assert invariant_violated("max_delta", 10i64, 7i64, 1i64)
+    assert !invariant_violated("max_delta", 10i64, 9i64, 1i64)
+}

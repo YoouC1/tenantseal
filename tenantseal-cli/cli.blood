@@ -1,0 +1,296 @@
+namespace tenantseal_cli
+
+pub fn say(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn say_err(s: str) -> bool needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    try {
+        let _ = std.sys.Stdio.write_err_bytes(b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn usage() -> str {
+    """
+tenantseal 0.1.0 — Proof-by-Exploit Multi-Tenant Auth, RBAC & Billing Security Verifier
+
+USAGE:
+  tenantseal audit <manifest.json> [--out-json FILE] [--out-md FILE] [--out-compliance FILE] [--redact] [--insecure] [--ca-pem FILE]
+  tenantseal replay <report.json>
+  tenantseal report <report.json> [--format md|compliance] [--redact]
+  tenantseal init [output.json]
+  tenantseal mcp
+  tenantseal --version
+"""
+}
+
+pub fn starter_manifest() -> str {
+    """
+{
+  "name": "my-saas-staging",
+  "base_url": "http://127.0.0.1:8080",
+  "tenants": [
+    {"id": "tenant_a", "auth_kind": "bearer", "token": "REPLACE_TENANT_A_TOKEN", "canary": "CANARY_TENANT_A_SECRET"},
+    {"id": "tenant_b", "auth_kind": "bearer", "token": "REPLACE_TENANT_B_TOKEN", "canary": "CANARY_TENANT_B_SECRET"}
+  ],
+  "roles": [
+    {"role": "admin", "tenant_id": "tenant_a", "auth_kind": "bearer", "token": "REPLACE_ADMIN_TOKEN"},
+    {"role": "member", "tenant_id": "tenant_a", "auth_kind": "bearer", "token": "REPLACE_MEMBER_TOKEN"},
+    {"role": "viewer", "tenant_id": "tenant_a", "auth_kind": "bearer", "token": "REPLACE_VIEWER_TOKEN"}
+  ],
+  "bola_cases": [
+    {
+      "id": "bola-project-read",
+      "name": "Cross-tenant project read isolation",
+      "method": "GET",
+      "path": "/api/projects/{id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "proj-a-001"
+    }
+  ],
+  "rbac_cases": [
+    {
+      "id": "rbac-admin-export",
+      "name": "Admin billing export restricted to admin role",
+      "method": "GET",
+      "path": "/api/admin/billing-export",
+      "admin_role": "admin",
+      "low_priv_roles": ["member", "viewer", "unauth"],
+      "admin_canary": "ADMIN_BILLING_CANARY"
+    }
+  ],
+  "race_cases": [
+    {
+      "id": "race-credit-redeem",
+      "name": "Concurrent credit redemption prevents double-spend",
+      "method": "POST",
+      "path": "/api/credits/redeem",
+      "body": "{\\\"amount\\\": 1}",
+      "tenant_id": "tenant_a",
+      "concurrency": 12,
+      "oracle_path": "/api/billing/state",
+      "oracle_field": "credits_balance",
+      "invariant": "min_value",
+      "threshold": 0
+    }
+  ],
+  "webhook_cases": [
+    {
+      "id": "webhook-stripe-sig",
+      "name": "Stripe webhook rejects unsigned and tampered payloads",
+      "path": "/api/webhooks/stripe",
+      "payload": "{\\\"type\\\":\\\"invoice.paid\\\",\\\"data\\\":{\\\"tenant_id\\\":\\\"tenant_a\\\",\\\"plan\\\":\\\"enterprise\\\"}}",
+      "oracle_path": "/api/billing/state",
+      "oracle_tenant": "tenant_a",
+      "oracle_field": "plan",
+      "forged_value": "enterprise",
+      "expected_baseline": "starter"
+    }
+  ]
+}
+"""
+}
+
+priv fn write_file_checked(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.write_text(path, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            say_err("tenantseal: failed to write '$path'\n")
+            false
+        }
+    }
+}
+
+priv fn cmd_audit(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    if argv.len() < 2u64 {
+        say_err("tenantseal audit: missing manifest path\n")
+        say_err(usage())
+        return 2u8
+    }
+    let manifest_path: str = argv[1u64].clone()
+    let out_json: str = ""
+    let out_md: str = ""
+    let out_comp: str = ""
+    let redact: bool = false
+    let insecure: bool = false
+    let ca_pem: str = ""
+
+    let idx: u64 = 2u64
+    let _: bool = loop (iter: u64 = 0u64) {
+        if iter > 64u64 || idx >= argv.len() { break true }
+        let arg: str = argv[idx].clone()
+        if arg == "--out-json" && idx + 1u64 < argv.len() {
+            out_json = argv[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--out-md" && idx + 1u64 < argv.len() {
+            out_md = argv[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--out-compliance" && idx + 1u64 < argv.len() {
+            out_comp = argv[idx + 1u64].clone()
+            idx += 2u64
+        } else if arg == "--redact" {
+            redact = true
+            idx += 1u64
+        } else if arg == "--insecure" {
+            insecure = true
+            idx += 1u64
+        } else if arg == "--ca-pem" && idx + 1u64 < argv.len() {
+            ca_pem = argv[idx + 1u64].clone()
+            idx += 2u64
+        } else {
+            idx += 1u64
+        }
+        continue(iter + 1u64)
+    }
+
+    let raw: str = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => {
+            say_err("tenantseal: cannot read manifest '$manifest_path'\n")
+            return 2u8
+        }
+        std.Malformed { .. } => {
+            say_err("tenantseal: manifest '$manifest_path' is not valid UTF-8\n")
+            return 2u8
+        }
+    }
+
+    let manifest = tenantseal_core.parse_manifest_json(raw) catch {
+        tenantseal_core.ManifestError { message } => {
+            say_err("tenantseal: manifest parse error: $message\n")
+            return 2u8
+        }
+    }
+
+    if insecure {
+        manifest.insecure_tls = true
+    }
+    if !ca_pem.is_empty() {
+        manifest.ca_pem_path = ca_pem.clone()
+    }
+
+    let report = tenantseal_verify.run_audit(manifest)
+
+    if !out_json.is_empty() {
+        let js = tenantseal_report.render_json(report, redact)
+        if !write_file_checked(out_json, js) { return 2u8 }
+    }
+    if !out_md.is_empty() {
+        let md = tenantseal_report.render_markdown(report, redact)
+        if !write_file_checked(out_md, md) { return 2u8 }
+    }
+    if !out_comp.is_empty() {
+        let comp = tenantseal_report.render_compliance_json(report)
+        if !write_file_checked(out_comp, comp) { return 2u8 }
+    }
+
+    say("tenantseal audit: ${report.target_name} (${report.base_url})\n")
+    say("Coverage: total=${report.total_cases} tested=${report.tested} passed=${report.passed} vulnerable=${report.vulnerable} skipped=${report.skipped}\n")
+    for rec in report.records {
+        let oc = tenantseal_core.outcome_str(rec.outcome)
+        say("  [$oc] ${rec.case_id} (${rec.suite}): ${rec.reason}\n")
+    }
+    if !report.findings.is_empty() {
+        say("\nConfirmed Proof-by-Exploit Findings (${report.findings.len()}):\n")
+        for f in report.findings {
+            let poc: str = if redact { f.curl_poc_redacted.clone() } else { f.curl_poc.clone() }
+            say("  - [${f.severity}] ${f.id}: ${f.title}\n")
+            say("    Proof: ${f.proof_summary}\n")
+            say("    PoC:   $poc\n")
+        }
+        return 1u8
+    }
+    0u8
+}
+
+priv fn cmd_replay(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if argv.len() < 2u64 {
+        say_err("tenantseal replay: missing report.json path\n")
+        return 2u8
+    }
+    let path: str = argv[1u64].clone()
+    let raw: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { say_err("tenantseal: cannot read '$path'\n"); return 2u8 }
+        std.Malformed { .. } => { say_err("tenantseal: invalid UTF-8 in '$path'\n"); return 2u8 }
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let count: u64 = try {
+        let n: u64 = 0u64
+        if root.opt_field("findings")? is .Some(arr) {
+            let cur = arr
+            while cur.next_elem()? is .Some(el) {
+                let id = el.str_or("id", "")?
+                let poc = el.str_or("curl_poc", "")?
+                say("# $id\n$poc\n\n")
+                n += 1u64
+            }
+        }
+        n
+    } catch {
+        std.json.Bad { .. } => { say_err("tenantseal: invalid JSON report '$path'\n"); return 2u8 }
+    }
+    if count == 0u64 {
+        say("# No findings to replay in $path\n")
+    }
+    0u8
+}
+
+priv fn cmd_report(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if argv.len() < 2u64 {
+        say_err("tenantseal report: missing report.json path\n")
+        return 2u8
+    }
+    let path: str = argv[1u64].clone()
+    let raw: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { say_err("tenantseal: cannot read '$path'\n"); return 2u8 }
+        std.Malformed { .. } => { say_err("tenantseal: invalid UTF-8 in '$path'\n"); return 2u8 }
+    }
+    say(raw)
+    say("\n")
+    0u8
+}
+
+priv fn cmd_init(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dest: str = if argv.len() >= 2u64 { argv[1u64].clone() } else { "tenantseal.json" }
+    if !write_file_checked(dest, starter_manifest()) { return 2u8 }
+    say("Wrote starter manifest to $dest\n")
+    0u8
+}
+
+pub fn run_cli(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    if argv.is_empty() {
+        say(usage())
+        return 0u8
+    }
+    let cmd: str = argv[0u64].clone()
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        say("tenantseal 0.1.0 (Blood 0.0.21)\n")
+        return 0u8
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        say(usage())
+        return 0u8
+    }
+    if cmd == "audit" { return cmd_audit(argv) }
+    if cmd == "replay" { return cmd_replay(argv) }
+    if cmd == "report" { return cmd_report(argv) }
+    if cmd == "init" { return cmd_init(argv) }
+    if cmd == "mcp" { return run_mcp_stdio() }
+    say_err("tenantseal: unknown command '$cmd'\n")
+    say_err(usage())
+    2u8
+}

@@ -1,0 +1,110 @@
+namespace tenantseal_core
+
+test "parse_manifest_json parses tenants roles and all 4 suites" {
+    let raw: str = """
+{
+  "name": "demo-saas",
+  "base_url": "http://127.0.0.1:18080",
+  "tenants": [
+    {"id": "tenant_a", "auth_kind": "bearer", "token": "tok_a", "canary": "CANARY_A_999"},
+    {"id": "tenant_b", "auth_kind": "bearer", "token": "tok_b", "canary": "CANARY_B_888"}
+  ],
+  "roles": [
+    {"role": "admin", "tenant_id": "tenant_a", "auth_kind": "bearer", "token": "tok_admin"},
+    {"role": "member", "tenant_id": "tenant_a", "auth_kind": "bearer", "token": "tok_member"}
+  ],
+  "bola_cases": [
+    {"id": "bola-1", "name": "project read", "method": "GET", "path": "/api/projects/{id}", "owner_tenant": "tenant_a", "attacker_tenant": "tenant_b", "resource_id": "proj-a1"}
+  ],
+  "rbac_cases": [
+    {"id": "rbac-1", "name": "admin export", "method": "GET", "path": "/api/admin/export", "admin_role": "admin", "low_priv_roles": ["member"], "admin_canary": "ADMIN_SECRET"}
+  ],
+  "race_cases": [
+    {"id": "race-1", "name": "credit redeem", "method": "POST", "path": "/api/credits/redeem", "tenant_id": "tenant_a", "concurrency": 12, "oracle_path": "/api/billing/state", "oracle_field": "credits_balance", "invariant": "min_value", "threshold": 0}
+  ],
+  "webhook_cases": [
+    {"id": "wh-1", "name": "stripe webhook", "path": "/api/webhooks/stripe", "oracle_path": "/api/billing/state", "oracle_field": "plan", "forged_value": "enterprise", "expected_baseline": "starter"}
+  ]
+}
+"""
+    let m = parse_manifest_json(raw) catch { ManifestError { .. } => { assert false; return } }
+    assert m.name == "demo-saas"
+    assert m.tenants.len() == 2u64
+    assert m.roles.len() == 2u64
+    assert m.bola_cases.len() == 1u64
+    assert m.rbac_cases.len() == 1u64
+    assert m.race_cases.len() == 1u64
+    assert m.webhook_cases.len() == 1u64
+    assert replace_all("/api/projects/{id}", "{id}", "proj-a1") == "/api/projects/proj-a1"
+}
+
+test "curl builder produces raw and redacted replay commands" {
+    let hdrs: Vec<HeaderKV> = [HeaderKV { name: "Authorization", value: "Bearer secret_tok" }]
+    let raw = build_curl_command("GET", "http://127.0.0.1:8080/api/x", hdrs, "", false)
+    let red = build_curl_command("GET", "http://127.0.0.1:8080/api/x", hdrs, "", true)
+    assert raw.contains("secret_tok")
+    assert !red.contains("secret_tok")
+    assert red.contains("<REDACTED>")
+}
+
+test "json oracle extraction reads i64 and str cleanly" {
+    let body: str = "{\"credits_balance\": -3, \"plan\": \"enterprise\"}"
+    assert extract_json_i64(body, "credits_balance") == .Some(-3i64)
+    assert extract_json_str(body, "plan") == .Some("enterprise")
+}
+
+test "dot-path and array-index json oracle extraction handles nested objects and arrays" {
+    let body: str = """
+{
+  "data": {
+    "subscription": {"plan": "enterprise", "seats": 42},
+    "credits": {"balance": -7},
+    "items": [
+      {"role": "admin", "count": 1},
+      {"role": "member", "count": 5}
+    ],
+    "meta": {"usage": {"seats_used": 17}}
+  }
+}
+"""
+    assert extract_json_i64(body, "data.credits.balance") == .Some(-7i64)
+    assert extract_json_i64(body, "data.subscription.seats") == .Some(42i64)
+    assert extract_json_i64(body, "data.items.1.count") == .Some(5i64)
+    assert extract_json_i64(body, "data.meta.usage.seats_used") == .Some(17i64)
+    assert extract_json_str(body, "data.subscription.plan") == .Some("enterprise")
+    assert extract_json_str(body, "data.items.0.role") == .Some("admin")
+}
+
+test "dot-path json oracle extraction returns None for missing keys nulls and wrong types" {
+    let body: str = "{\"data\":{\"plan\":null,\"seats\":\"42\",\"ratio\":1.5,\"flag\":true},\"items\":[]}"
+    assert extract_json_i64(body, "data.missing") == .None
+    assert extract_json_i64(body, "data.plan") == .None
+    assert extract_json_i64(body, "data.seats") == .None
+    assert extract_json_i64(body, "data.ratio") == .None
+    assert extract_json_i64(body, "data.flag") == .None
+    assert extract_json_i64(body, "items.0") == .None
+    assert extract_json_str(body, "data.seats") == .Some("42")
+    assert extract_json_str(body, "data.missing") == .None
+    assert extract_json_str(body, "data.plan") == .None
+    assert extract_json_i64(body, "") == .None
+    assert extract_json_i64("not json", "data.x") == .None
+}
+
+test "redacted curl PoC masks auth cookie and api-key headers and escapes shell quotes" {
+    let hdrs: Vec<HeaderKV> = [
+        HeaderKV { name: "Authorization", value: "Bearer top_secret_tok" },
+        HeaderKV { name: "Cookie", value: "session=s3cr3t_cookie" },
+        HeaderKV { name: "X-API-Key", value: "api_key_abc" },
+        HeaderKV { name: "X-Custom", value: "it's-custom" },
+    ]
+    let red = build_curl_command("POST", "https://staging.example.test/api/x", hdrs, "{\"note\":\"o'brien\"}", true)
+    assert !red.contains("top_secret_tok")
+    assert !red.contains("s3cr3t_cookie")
+    assert !red.contains("api_key_abc")
+    assert red.contains("<REDACTED>")
+    assert red.contains("it'\\''s-custom")
+    assert red.contains("o'\\''brien")
+    let raw = build_curl_command("POST", "https://staging.example.test/api/x", hdrs, "", false)
+    assert raw.contains("top_secret_tok")
+    assert build_race_curl_command("POST", "https://example.test/r", [], "", 5u64, true).contains("seq 1 5")
+}

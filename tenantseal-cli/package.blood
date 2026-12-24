@@ -1,0 +1,13 @@
+/// Single native tenantseal binary supporting audit, replay, report, init, and mcp (JSON-RPC stdio).
+Package {
+    name: "tenantseal-cli"
+    entry: "tenantseal_cli.main"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio, .Env, .Net, .Clock, .Scheduler, .Process, .Random]
+    deps: [
+        Dep { name: "tenantseal-core", caps: [] }
+        Dep { name: "tenantseal-http", caps: [.Net, .Clock, .Scheduler, .Fs, .Process, .Random] }
+        Dep { name: "tenantseal-verify", caps: [.Net, .Clock, .Scheduler, .Fs, .Process, .Random] }
+        Dep { name: "tenantseal-report", caps: [] }
+    ]
+}

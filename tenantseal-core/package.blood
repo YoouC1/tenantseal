@@ -1,0 +1,6 @@
+/// Pure core schema, JSON manifest parser, findings model, and replayable curl PoC builder.
+Package {
+    name: "tenantseal-core"
+    version: "0.1.0"
+    caps: []
+}

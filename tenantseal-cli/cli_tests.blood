@@ -1,0 +1,12 @@
+namespace tenantseal_cli
+
+test "starter_manifest is valid parseable JSON manifest" {
+    let m = tenantseal_core.parse_manifest_json(starter_manifest()) catch {
+        tenantseal_core.ManifestError { .. } => { assert false; return }
+    }
+    assert m.tenants.len() == 2u64
+    assert m.bola_cases.len() == 1u64
+    assert m.rbac_cases.len() == 1u64
+    assert m.race_cases.len() == 1u64
+    assert m.webhook_cases.len() == 1u64
+}

@@ -1,0 +1,53 @@
+namespace tenantseal_core
+
+pub struct HeaderKV {
+    pub name: str,
+    pub value: str,
+}
+
+/// Single-quote shell escaping safe for POSIX sh/bash.
+pub fn shell_quote(s: str) -> str {
+    let escaped: str = replace_all(s, "'", "'\\''")
+    "'$escaped'"
+}
+
+pub fn build_curl_command(
+    method: str,
+    url: str,
+    headers: Vec<HeaderKV>,
+    body: str,
+    redact_secrets: bool,
+) -> str {
+    let cmd: str = "curl -sS -i -X $method"
+    for h in headers {
+        let lower_name: str = std.text.ascii_lower_str(h.name)
+        let is_secret: bool = lower_name == "authorization" || lower_name == "cookie" || lower_name == "x-api-key"
+        let val: str = if redact_secrets && is_secret {
+            "<REDACTED>"
+        } else {
+            h.value.clone()
+        }
+        let hv: str = "${h.name}: $val"
+        cmd.push(" -H ")
+        cmd.push(shell_quote(hv))
+    }
+    if !body.is_empty() {
+        cmd.push(" -H 'Content-Type: application/json' --data-raw ")
+        cmd.push(shell_quote(body))
+    }
+    cmd.push(" ")
+    cmd.push(shell_quote(url))
+    cmd
+}
+
+pub fn build_race_curl_command(
+    method: str,
+    url: str,
+    headers: Vec<HeaderKV>,
+    body: str,
+    concurrency: u64,
+    redact_secrets: bool,
+) -> str {
+    let single: str = build_curl_command(method, url, headers, body, redact_secrets)
+    "for i in $(seq 1 $concurrency); do $single & done; wait"
+}

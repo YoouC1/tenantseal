@@ -1,0 +1,63 @@
+{
+  "name": "my-saas-staging",
+  "base_url": "http://127.0.0.1:8080",
+  "tenants": [
+    {"id": "tenant_a", "auth_kind": "bearer", "token": "REPLACE_TENANT_A_TOKEN", "canary": "CANARY_TENANT_A_SECRET"},
+    {"id": "tenant_b", "auth_kind": "bearer", "token": "REPLACE_TENANT_B_TOKEN", "canary": "CANARY_TENANT_B_SECRET"}
+  ],
+  "roles": [
+    {"role": "admin", "tenant_id": "tenant_a", "auth_kind": "bearer", "token": "REPLACE_ADMIN_TOKEN"},
+    {"role": "member", "tenant_id": "tenant_a", "auth_kind": "bearer", "token": "REPLACE_MEMBER_TOKEN"},
+    {"role": "viewer", "tenant_id": "tenant_a", "auth_kind": "bearer", "token": "REPLACE_VIEWER_TOKEN"}
+  ],
+  "bola_cases": [
+    {
+      "id": "bola-project-read",
+      "name": "Cross-tenant project read isolation",
+      "method": "GET",
+      "path": "/api/projects/{id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "proj-a-001"
+    }
+  ],
+  "rbac_cases": [
+    {
+      "id": "rbac-admin-export",
+      "name": "Admin billing export restricted to admin role",
+      "method": "GET",
+      "path": "/api/admin/billing-export",
+      "admin_role": "admin",
+      "low_priv_roles": ["member", "viewer", "unauth"],
+      "admin_canary": "ADMIN_BILLING_CANARY"
+    }
+  ],
+  "race_cases": [
+    {
+      "id": "race-credit-redeem",
+      "name": "Concurrent credit redemption prevents double-spend",
+      "method": "POST",
+      "path": "/api/credits/redeem",
+      "body": "{\"amount\": 1}",
+      "tenant_id": "tenant_a",
+      "concurrency": 12,
+      "oracle_path": "/api/billing/state",
+      "oracle_field": "credits_balance",
+      "invariant": "min_value",
+      "threshold": 0
+    }
+  ],
+  "webhook_cases": [
+    {
+      "id": "webhook-stripe-sig",
+      "name": "Stripe webhook rejects unsigned and tampered payloads",
+      "path": "/api/webhooks/stripe",
+      "payload": "{\"type\":\"invoice.paid\",\"data\":{\"tenant_id\":\"tenant_a\",\"plan\":\"enterprise\"}}",
+      "oracle_path": "/api/billing/state",
+      "oracle_tenant": "tenant_a",
+      "oracle_field": "plan",
+      "forged_value": "enterprise",
+      "expected_baseline": "starter"
+    }
+  ]
+}

@@ -1,0 +1,173 @@
+namespace tenantseal_cli
+
+priv fn jsonrpc_result(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}\n"
+}
+
+priv fn jsonrpc_error(id_raw: str, code: i64, msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    let id_ok: bool = try {
+        w.field_raw("id", id_raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !id_ok {
+        return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n"
+    }
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", msg)
+    w.end_object()
+    w.end_object()
+    let out = w.finish()
+    out.push("\n")
+    out
+}
+
+priv fn handle_mcp_line(line: str) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    let trimmed: str = line.trim().clone()
+    if trimmed.is_empty() { return .None }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let method: str = try { root.str_or("method", "")? } catch { std.json.Bad { .. } => return .Some(jsonrpc_error("null", -32700i64, "Parse error")) }
+    let id_raw: str = try {
+        match root.opt_field("id")? {
+            .Some(id_c) => {
+                let raw_slice = id_c.raw()?
+                let v: Vec<u8> = []
+                for byte in raw_slice { v.push(byte) }
+                let b = std.bytes.Bytes.from_vec(move v)
+                b.to_str() catch { std.Malformed { .. } => "null" }
+            }
+            .None => "null",
+        }
+    } catch {
+        std.json.Bad { .. } => "null"
+    }
+
+    if method == "notifications/initialized" {
+        return .None
+    }
+    if method == "initialize" {
+        return .Some(jsonrpc_result(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tenantseal\",\"version\":\"0.1.0\"}}"))
+    }
+    if method == "tools/list" {
+        return .Some(jsonrpc_result(id_raw, "{\"tools\":[{\"name\":\"tenantseal_audit\",\"description\":\"Run deterministic Proof-by-Exploit multi-tenant BOLA, RBAC, billing race, and Stripe webhook verification from a manifest path over HTTP or HTTPS.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"manifest_path\":{\"type\":\"string\"},\"redact\":{\"type\":\"boolean\"},\"insecure\":{\"type\":\"boolean\"},\"tls_ca_pem_path\":{\"type\":\"string\"}},\"required\":[\"manifest_path\"]}}]}"))
+    }
+    if method == "tools/call" {
+        let tool_name: str = try {
+            match root.opt_field("params")? {
+                .Some(p) => p.str_or("name", "")?,
+                .None => "",
+            }
+        } catch { std.json.Bad { .. } => return .Some(jsonrpc_error(id_raw, -32602i64, "Invalid tool call params")) }
+
+        if tool_name == "tenantseal_audit" {
+            let mpath: str = try {
+                match root.opt_field("params")? {
+                    .Some(p) => match p.opt_field("arguments")? {
+                        .Some(a) => a.str_or("manifest_path", "")?,
+                        .None => "",
+                    },
+                    .None => "",
+                }
+            } catch { std.json.Bad { .. } => return .Some(jsonrpc_error(id_raw, -32602i64, "Invalid manifest_path argument")) }
+            let redact: bool = try {
+                match root.opt_field("params")? {
+                    .Some(p) => match p.opt_field("arguments")? {
+                        .Some(a) => a.bool_or("redact", true)?,
+                        .None => true,
+                    },
+                    .None => true,
+                }
+            } catch { std.json.Bad { .. } => true }
+
+            let raw_m: str = std.sys.Fs.read_text(mpath) catch {
+                std.sys.IoError { .. } => return .Some(jsonrpc_error(id_raw, -32602i64, "cannot read manifest_path: $mpath"))
+                std.Malformed { .. } => return .Some(jsonrpc_error(id_raw, -32602i64, "invalid UTF-8 in manifest_path"))
+            }
+            let insecure: bool = try {
+                match root.opt_field("params")? {
+                    .Some(p) => match p.opt_field("arguments")? {
+                        .Some(a) => a.bool_or("insecure", false)?,
+                        .None => false,
+                    },
+                    .None => false,
+                }
+            } catch { std.json.Bad { .. } => false }
+            let ca_pem: str = try {
+                match root.opt_field("params")? {
+                    .Some(p) => match p.opt_field("arguments")? {
+                        .Some(a) => a.str_or("tls_ca_pem_path", "")?,
+                        .None => "",
+                    },
+                    .None => "",
+                }
+            } catch { std.json.Bad { .. } => return .Some(jsonrpc_error(id_raw, -32602i64, "Invalid TLS CA argument")) }
+            let manifest = tenantseal_core.parse_manifest_json(raw_m) catch {
+                tenantseal_core.ManifestError { message } => return .Some(jsonrpc_error(id_raw, -32602i64, message))
+            }
+            if insecure { manifest.insecure_tls = true }
+            if !ca_pem.is_empty() { manifest.ca_pem_path = ca_pem.clone() }
+            let report = tenantseal_verify.run_audit(manifest)
+            let rep_json = tenantseal_report.render_json(report, redact)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("content")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", rep_json)
+            w.end_object()
+            w.end_array()
+            w.end_object()
+            return .Some(jsonrpc_result(id_raw, w.finish()))
+        }
+        return .Some(jsonrpc_error(id_raw, -32601i64, "Unknown tool: $tool_name"))
+    }
+    .Some(jsonrpc_error(id_raw, -32601i64, "Method not found: $method"))
+}
+
+pub fn run_mcp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    let pending: str = ""
+    let buf = std.bytes.Bytes.new()
+    let _: bool = loop (iter: u64 = 0u64) {
+        if iter > 100000u64 { break true }
+        let nl: u64 = pending.find("\n") ?? u64.MAX
+        if nl != u64.MAX {
+            let line: str = pending[0u64..nl].clone()
+            let rest: str = pending[nl + 1u64..].clone()
+            pending.clear()
+            pending.push(rest)
+            if handle_mcp_line(line) is .Some(resp) {
+                say(resp)
+            }
+            continue(iter + 1u64)
+        }
+        buf.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            if !pending.is_empty() {
+                if handle_mcp_line(pending) is .Some(resp) {
+                    say(resp)
+                }
+            }
+            break true
+        }
+        let chunk: str = buf.to_str() catch {
+            std.Malformed { .. } => {
+                say(jsonrpc_error("null", -32700i64, "Parse error: invalid UTF-8 input"))
+                break true
+            }
+        }
+        pending.push(chunk)
+        continue(iter + 1u64)
+    }
+    0u8
+}

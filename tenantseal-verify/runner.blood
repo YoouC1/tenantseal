@@ -1,0 +1,57 @@
+namespace tenantseal_verify
+
+/// Executes all declared verification suites in a manifest and builds the honest coverage report.
+pub fn run_audit(m: tenantseal_core.Manifest) -> tenantseal_core.AuditReport needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    let records: Vec<tenantseal_core.CaseRecord> = []
+    let findings: Vec<tenantseal_core.Finding> = []
+
+    for c in m.bola_cases {
+        let (rec, fopt) = run_bola_case(m, c)
+        records.push(rec)
+        if fopt is .Some(f) { findings.push(f) }
+    }
+    for c in m.rbac_cases {
+        let (rec, fopt) = run_rbac_case(m, c)
+        records.push(rec)
+        if fopt is .Some(f) { findings.push(f) }
+    }
+    for c in m.race_cases {
+        let (rec, fopt) = run_race_case(m, c)
+        records.push(rec)
+        if fopt is .Some(f) { findings.push(f) }
+    }
+    for c in m.webhook_cases {
+        let (rec, fopt) = run_webhook_case(m, c)
+        records.push(rec)
+        if fopt is .Some(f) { findings.push(f) }
+    }
+
+    let total: u64 = records.len()
+    let passed: u64 = 0u64
+    let vulnerable: u64 = 0u64
+    let skipped: u64 = 0u64
+    for r in records {
+        match r.outcome {
+            .Passed => { passed += 1u64 },
+            .Vulnerable => { vulnerable += 1u64 },
+            .Skipped => { skipped += 1u64 },
+        }
+    }
+    let tested: u64 = passed + vulnerable
+    let ts_ns: i64 = std.time.wall_ns()
+    let ts_s: i64 = ts_ns / 1_000_000_000i64
+
+    tenantseal_core.AuditReport {
+        tool_version: "tenantseal 0.1.0",
+        target_name: m.name.clone(),
+        base_url: m.base_url.clone(),
+        timestamp_unix_s: ts_s,
+        total_cases: total,
+        tested: tested,
+        passed: passed,
+        vulnerable: vulnerable,
+        skipped: skipped,
+        records: records,
+        findings: findings,
+    }
+}

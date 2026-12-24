@@ -1,0 +1,177 @@
+{
+  "name": "saas-reference-testbed",
+  "base_url": "http://127.0.0.1:18081",
+  "tenants": [
+    {
+      "id": "tenant_a",
+      "auth_kind": "bearer",
+      "token": "tok_tenant_a_owner",
+      "canary": "CANARY_ACME_PRIV_8841"
+    },
+    {
+      "id": "tenant_b",
+      "auth_kind": "bearer",
+      "token": "tok_tenant_b_owner",
+      "canary": "CANARY_GLOBEX_PRIV_3392"
+    }
+  ],
+  "roles": [
+    {
+      "role": "admin",
+      "tenant_id": "tenant_a",
+      "auth_kind": "bearer",
+      "token": "tok_admin_a"
+    },
+    {
+      "role": "member",
+      "tenant_id": "tenant_a",
+      "auth_kind": "bearer",
+      "token": "tok_member_a"
+    },
+    {
+      "role": "viewer",
+      "tenant_id": "tenant_a",
+      "auth_kind": "bearer",
+      "token": "tok_viewer_a"
+    }
+  ],
+  "bola_cases": [
+    {
+      "id": "bug1-bola-project-read",
+      "name": "Cross-tenant project read isolation (/api/projects/{id})",
+      "method": "GET",
+      "path": "/api/projects/{id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "proj-a1",
+      "expected_canary": "CANARY_ACME_PRIV_8841"
+    },
+    {
+      "id": "bug2-bola-doc-delete",
+      "name": "Cross-tenant document delete isolation (/api/documents/{id})",
+      "method": "DELETE",
+      "path": "/api/documents/{id}",
+      "baseline_method": "GET",
+      "baseline_path": "/api/documents/{id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "doc-a1",
+      "expected_canary": "CANARY_ACME_DOC_7712",
+      "mutation_marker": "__DELETED__"
+    },
+    {
+      "id": "trap1-public-templates",
+      "name": "FP Trap #1: Intentionally public templates endpoint",
+      "method": "GET",
+      "path": "/api/public/templates",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "none",
+      "public": true
+    },
+    {
+      "id": "trap2-shared-template",
+      "name": "FP Trap #2: Shared cross-tenant template returning 200 OK without private canary",
+      "method": "GET",
+      "path": "/api/shared/templates/{id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "onboarding-kit",
+      "expected_canary": "CANARY_ACME_PRIV_8841",
+      "shared": true
+    },
+    {
+      "id": "trap3-orm-empty-200",
+      "name": "FP Trap #3: Tenant-scoped ORM filter returning 200 OK with empty []",
+      "method": "GET",
+      "path": "/api/invoices",
+      "query": "project_id={id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "proj-a1",
+      "expected_canary": "CANARY_ACME_INV_5520"
+    },
+    {
+      "id": "trap4-404-masking",
+      "name": "FP Trap #4: 404 Not Found masking on unauthorized tenant secret",
+      "method": "GET",
+      "path": "/api/secrets/{id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "sec-a1",
+      "expected_canary": "CANARY_ACME_SEC_4410"
+    }
+  ],
+  "rbac_cases": [
+    {
+      "id": "bug3-rbac-billing-export",
+      "name": "Admin billing export restricted from member/viewer/unauth",
+      "method": "GET",
+      "path": "/api/admin/billing-export",
+      "admin_role": "admin",
+      "low_priv_roles": [
+        "member",
+        "viewer",
+        "unauth"
+      ],
+      "admin_canary": "ADMIN_BILLING_KEY_9917"
+    }
+  ],
+  "race_cases": [
+    {
+      "id": "bug4-race-credit-redeem",
+      "name": "Concurrent credit redemption prevents negative double-spend",
+      "method": "POST",
+      "path": "/api/credits/redeem",
+      "body": "{\"amount\":1}",
+      "tenant_id": "tenant_a",
+      "concurrency": 12,
+      "oracle_path": "/api/billing/state",
+      "oracle_field": "credits_balance",
+      "invariant": "min_value",
+      "threshold": 0
+    },
+    {
+      "id": "trap5-idempotent-payment",
+      "name": "FP Trap #5: Idempotent payment returns 200 OK on concurrent retries while charging once",
+      "method": "POST",
+      "path": "/api/payments/charge",
+      "body": "{\"amount\":4900}",
+      "tenant_id": "tenant_a",
+      "concurrency": 12,
+      "oracle_path": "/api/billing/state",
+      "oracle_field": "charges_count",
+      "invariant": "max_value",
+      "threshold": 1,
+      "idempotent_retry": true,
+      "idempotency_header": "Idempotency-Key",
+      "idempotency_key": "idem-bench-2026-001"
+    }
+  ],
+  "webhook_cases": [
+    {
+      "id": "bug5-webhook-stripe-unsigned",
+      "name": "Stripe webhook enforces HMAC signature before upgrading plan",
+      "path": "/api/webhooks/stripe",
+      "payload": "{\"type\":\"invoice.paid\",\"data\":{\"tenant_id\":\"tenant_a\",\"plan\":\"enterprise\"}}",
+      "sig_header": "Stripe-Signature",
+      "oracle_path": "/api/billing/state",
+      "oracle_tenant": "tenant_a",
+      "oracle_field": "plan",
+      "forged_value": "enterprise",
+      "expected_baseline": "starter"
+    },
+    {
+      "id": "trap6-webhook-stripe-signed",
+      "name": "FP Trap #6: Properly signed Stripe webhook rejects unsigned/tampered payloads",
+      "path": "/api/webhooks/stripe-signed",
+      "payload": "{\"type\":\"invoice.paid\",\"data\":{\"tenant_id\":\"tenant_a\",\"plan\":\"enterprise\"}}",
+      "sig_header": "Stripe-Signature",
+      "oracle_path": "/api/billing/state",
+      "oracle_tenant": "tenant_a",
+      "oracle_field": "signed_plan",
+      "forged_value": "enterprise",
+      "expected_baseline": "starter"
+    }
+  ]
+}

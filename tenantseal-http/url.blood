@@ -1,0 +1,71 @@
+namespace tenantseal_http
+
+pub struct ParsedUrl {
+    pub host: str,
+    pub port: u16,
+    pub path_and_query: str,
+    pub tls: bool,
+}
+
+pub struct UrlError {
+    pub message: str,
+}
+
+pub fn join_url(base_url: str, path: str, query: str) -> str {
+    let b: str = if base_url.ends_with("/") {
+        base_url[0u64..base_url.len() - 1u64].clone()
+    } else {
+        base_url.clone()
+    }
+    let p: str = if path.starts_with("/") {
+        path.clone()
+    } else {
+        "/$path"
+    }
+    if query.is_empty() {
+        return "$b$p"
+    }
+    if p.contains("?") {
+        "$b$p&$query"
+    } else {
+        "$b$p?$query"
+    }
+}
+
+pub fn parse_u16_str(s: str) -> Option<u16> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch < 48u8 || ch > 57u8 { return .None }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 65535u64 { return .None }
+    }
+    .Some(acc.to_u16())
+}
+
+pub fn parse_url(raw: str) -> ParsedUrl fails { UrlError } {
+    let is_tls: bool = raw.starts_with("https://")
+    let rest: str = if is_tls {
+        raw[8u64..].clone()
+    } else if raw.starts_with("http://") {
+        raw[7u64..].clone()
+    } else {
+        fail UrlError { message: "unsupported URL scheme (expected http:// or https://): $raw" }
+    }
+    let slash: u64 = rest.find("/") ?? u64.MAX
+    let host_port: str = if slash == u64.MAX { rest.clone() } else { rest[0u64..slash].clone() }
+    let path_and_query: str = if slash == u64.MAX { "/" } else { rest[slash..].clone() }
+    if host_port.is_empty() {
+        fail UrlError { message: "empty host in URL: $raw" }
+    }
+    let default_port: u16 = if is_tls { 443u16 } else { 80u16 }
+    let colon: u64 = host_port.find(":") ?? u64.MAX
+    if colon == u64.MAX {
+        return ParsedUrl { host: host_port, port: default_port, path_and_query: path_and_query, tls: is_tls }
+    }
+    let host: str = host_port[0u64..colon].clone()
+    let port_s: str = host_port[colon + 1u64..].clone()
+    let port: u16 = parse_u16_str(port_s) ?? fail UrlError { message: "invalid port '$port_s' in URL: $raw" }
+    ParsedUrl { host: host, port: port, path_and_query: path_and_query, tls: is_tls }
+}

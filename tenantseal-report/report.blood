@@ -1,0 +1,142 @@
+namespace tenantseal_report
+
+/// Renders the full structured JSON audit report with honest coverage denominator and curl PoCs.
+pub fn render_json(r: tenantseal_core.AuditReport, redact_poc: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("tool_version", r.tool_version)
+    w.field_str("target_name", r.target_name)
+    w.field_str("base_url", r.base_url)
+    w.field_i64("timestamp_unix_s", r.timestamp_unix_s)
+
+    w.key("coverage")
+    w.begin_object()
+    w.field_u64("total_cases", r.total_cases)
+    w.field_u64("tested", r.tested)
+    w.field_u64("passed", r.passed)
+    w.field_u64("vulnerable", r.vulnerable)
+    w.field_u64("skipped", r.skipped)
+    w.end_object()
+
+    w.key("records")
+    w.begin_array()
+    for rec in r.records {
+        w.begin_object()
+        w.field_str("case_id", rec.case_id)
+        w.field_str("suite", rec.suite)
+        w.field_str("name", rec.name)
+        w.field_str("outcome", tenantseal_core.outcome_str(rec.outcome))
+        w.field_str("reason", rec.reason)
+        w.field_u64("elapsed_ms", rec.elapsed_ms)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("findings")
+    w.begin_array()
+    for f in r.findings {
+        w.begin_object()
+        w.field_str("id", f.id)
+        w.field_str("suite", f.suite)
+        w.field_str("severity", f.severity)
+        w.field_str("title", f.title)
+        w.field_str("case_id", f.case_id)
+        w.field_str("method", f.method)
+        w.field_str("endpoint", f.endpoint)
+        w.field_str("proof_summary", f.proof_summary)
+        w.field_bool("replay_confirmed", f.replay_confirmed)
+        w.field_u64("baseline_status", f.baseline_status)
+        w.field_u64("exploit_status", f.exploit_status)
+        let poc: str = if redact_poc { f.curl_poc_redacted.clone() } else { f.curl_poc.clone() }
+        w.field_str("curl_poc", poc)
+        w.field_str("curl_poc_redacted", f.curl_poc_redacted)
+        w.field_str("evidence_excerpt", f.evidence_excerpt)
+        w.key("soc2_controls")
+        w.begin_array()
+        for c in f.soc2_controls {
+            w.str(c)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}
+
+/// Renders a human-readable Markdown report with coverage denominator and 1-command replayable curl PoCs.
+pub fn render_markdown(r: tenantseal_core.AuditReport, redact_poc: bool) -> str {
+    let out: str = "# tenantseal Security Verification Report\n\n"
+    out.push("- **Target:** ${r.target_name} (`${r.base_url}`)\n")
+    out.push("- **Tool:** ${r.tool_version}\n")
+    out.push("- **Run Timestamp (Unix s):** ${r.timestamp_unix_s}\n")
+    let verdict: str = if r.vulnerable > 0u64 { "FAIL (${r.vulnerable} confirmed exploit(s))" } else { "PASS (0 confirmed exploits)" }
+    out.push("- **Verdict:** **${verdict}**\n\n")
+
+    out.push("## Honest Coverage Denominator\n\n")
+    out.push("| Metric | Count |\n|---|---:|\n")
+    out.push("| Total Declared Cases | ${r.total_cases} |\n")
+    out.push("| Tested | ${r.tested} |\n")
+    out.push("| Passed | ${r.passed} |\n")
+    out.push("| Vulnerable (Proof-by-Exploit) | ${r.vulnerable} |\n")
+    out.push("| Skipped | ${r.skipped} |\n\n")
+
+    out.push("## Case Results\n\n")
+    out.push("| Case ID | Suite | Name | Outcome | Elapsed (ms) | Notes |\n")
+    out.push("|---|---|---|---|---:|---|\n")
+    for rec in r.records {
+        let oc: str = tenantseal_core.outcome_str(rec.outcome)
+        out.push("| `${rec.case_id}` | ${rec.suite} | ${rec.name} | **${oc}** | ${rec.elapsed_ms} | ${rec.reason} |\n")
+    }
+    out.push("\n")
+
+    if r.findings.is_empty() {
+        out.push("## Confirmed Findings\n\nNone. All tested multi-tenant isolation, RBAC, billing race, and webhook signature invariants held.\n")
+    } else {
+        out.push("## Confirmed Findings (Proof-by-Exploit)\n\n")
+        for f in r.findings {
+            out.push("### [${f.severity}] ${f.id}: ${f.title}\n\n")
+            out.push("- **Suite:** ${f.suite}\n")
+            out.push("- **Endpoint:** `${f.method} ${f.endpoint}`\n")
+            out.push("- **Replay Confirmed:** ${f.replay_confirmed}\n")
+            out.push("- **Baseline Status -> Exploit Status:** ${f.baseline_status} -> ${f.exploit_status}\n")
+            out.push("- **Deterministic Proof:** ${f.proof_summary}\n")
+            out.push("- **Evidence Excerpt:** `${f.evidence_excerpt}`\n\n")
+            let poc: str = if redact_poc { f.curl_poc_redacted.clone() } else { f.curl_poc.clone() }
+            out.push("#### Replayable `curl` PoC\n\n```sh\n${poc}\n```\n\n")
+        }
+    }
+    out
+}
+
+/// Renders supplemental Vanta/Drata-compatible JSON evidence.
+/// Honestly labeled as supplemental CC8.1/CC7.1/CC6.1/CC6.3 automated logic verification evidence
+/// that does NOT replace an annual third-party manual penetration test.
+pub fn render_compliance_json(r: tenantseal_core.AuditReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", "tenantseal.compliance.v1")
+    w.field_str("evidence_classification", "supplemental_automated_logic_verification")
+    w.field_str("disclaimer", "Supplemental CI/staging evidence for SOC 2 CC6.1, CC6.3, CC7.1, and CC8.1 only. Does NOT replace an annual third-party manual penetration test.")
+    w.field_str("target_name", r.target_name)
+    w.field_i64("collected_at_unix_s", r.timestamp_unix_s)
+    w.field_str("status", if r.vulnerable == 0u64 { "PASS" } else { "FAIL" })
+    w.field_u64("tested_controls", r.tested)
+    w.field_u64("failed_controls", r.vulnerable)
+    w.field_u64("skipped_controls", r.skipped)
+    w.key("resources")
+    w.begin_array()
+    for rec in r.records {
+        w.begin_object()
+        w.field_str("uid", "${r.target_name}:${rec.case_id}")
+        w.field_str("display_name", rec.name)
+        w.field_str("suite", rec.suite)
+        w.field_str("outcome", tenantseal_core.outcome_str(rec.outcome))
+        w.field_str("detail", rec.reason)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

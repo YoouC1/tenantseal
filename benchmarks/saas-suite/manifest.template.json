@@ -1,0 +1,230 @@
+{
+  "name": "saas-multitenant-stress-suite",
+  "base_url": "https://127.0.0.1:18444",
+  "tls_ca_pem_path": "@CA_PEM@",
+  "tenants": [
+    {
+      "id": "tenant_a",
+      "auth_kind": "cookie",
+      "token": "session=tok_a_owner",
+      "canary": "CANARY_SUITE_OWNER_A_1001"
+    },
+    {
+      "id": "tenant_b",
+      "auth_kind": "cookie",
+      "token": "session=tok_b_owner",
+      "canary": "CANARY_SUITE_OWNER_B_2002"
+    }
+  ],
+  "roles": [
+    {
+      "role": "admin",
+      "tenant_id": "tenant_a",
+      "auth_kind": "cookie",
+      "token": "session=tok_admin_a"
+    },
+    {
+      "role": "member",
+      "tenant_id": "tenant_a",
+      "auth_kind": "cookie",
+      "token": "session=tok_member_a"
+    },
+    {
+      "role": "viewer",
+      "tenant_id": "tenant_a",
+      "auth_kind": "cookie",
+      "token": "session=tok_viewer_a"
+    }
+  ],
+  "bola_cases": [
+    {
+      "id": "suite-bug1-graphql-bola",
+      "name": "GraphQL cross-tenant workspace read (nested object)",
+      "method": "POST",
+      "path": "/graphql",
+      "baseline_method": "POST",
+      "baseline_path": "/graphql",
+      "body": "{\"query\":\"query($id: ID!){ workspace(id:$id){ id secretNote members { edges { node { role auditToken } } } } }\",\"variables\":{\"id\":\"{id}\"}}",
+      "baseline_body": "{\"query\":\"query($id: ID!){ workspace(id:$id){ id secretNote members { edges { node { role auditToken } } } } }\",\"variables\":{\"id\":\"{id}\"}}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "ws-a1",
+      "expected_canary": "CANARY_SUITE_GRAPHQL_7f3a"
+    },
+    {
+      "id": "suite-bug2-bola-members-array",
+      "name": "REST cross-tenant workspace members leak (nested array)",
+      "method": "GET",
+      "path": "/api/v2/workspaces/{id}/members",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "ws-a1",
+      "expected_canary": "CANARY_SUITE_MEMBER_42b1"
+    },
+    {
+      "id": "suite-bug3-bola-doc-delete",
+      "name": "Cross-tenant nested document delete",
+      "method": "DELETE",
+      "path": "/api/v2/documents/{id}",
+      "baseline_method": "GET",
+      "baseline_path": "/api/v2/documents/{id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "doc-a1",
+      "expected_canary": "CANARY_SUITE_DOC_9911",
+      "mutation_marker": "__DELETED__"
+    },
+    {
+      "id": "suite-trap1-public-status",
+      "name": "FP Trap #1: Public GraphQL/REST health endpoint",
+      "method": "GET",
+      "path": "/api/v2/public/status",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "none",
+      "public": true
+    },
+    {
+      "id": "suite-trap2-shared-template",
+      "name": "FP Trap #2: Shared template returns 200 without private canary",
+      "method": "GET",
+      "path": "/api/v2/shared/templates/{id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "onboarding-kit",
+      "expected_canary": "CANARY_SUITE_GRAPHQL_7f3a",
+      "shared": true
+    },
+    {
+      "id": "suite-trap3-empty-array-200",
+      "name": "FP Trap #3: Tenant-scoped nested array returns 200 with empty array",
+      "method": "GET",
+      "path": "/api/v2/workspaces/{id}/invoices",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "ws-a1",
+      "expected_canary": "CANARY_SUITE_INV_5520"
+    },
+    {
+      "id": "suite-trap4-404-masking",
+      "name": "FP Trap #4: 404 Not Found masking on another tenant secret",
+      "method": "GET",
+      "path": "/api/v2/secrets/{id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "sec-a1",
+      "expected_canary": "CANARY_SUITE_SEC_4410"
+    },
+    {
+      "id": "suite-trap7-session-rotation",
+      "name": "FP Trap #7: Session cookie rotation returns 200 with own profile only",
+      "method": "GET",
+      "path": "/api/v2/session/profile/{id}",
+      "owner_tenant": "tenant_a",
+      "attacker_tenant": "tenant_b",
+      "resource_id": "ws-a1",
+      "expected_canary": "CANARY_SUITE_GRAPHQL_7f3a"
+    }
+  ],
+  "rbac_cases": [
+    {
+      "id": "suite-bug4-rbac-admin-export",
+      "name": "Admin nested audit export restricted from member/viewer/unauth",
+      "method": "GET",
+      "path": "/api/v2/admin/audit-export",
+      "admin_role": "admin",
+      "low_priv_roles": [
+        "member",
+        "viewer",
+        "unauth"
+      ],
+      "admin_canary": "ADMIN_SUITE_KEY_5c9e"
+    },
+    {
+      "id": "suite-bug5-rbac-feature-flag-mutation",
+      "name": "Admin feature flag mutation restricted from member",
+      "method": "POST",
+      "path": "/api/v2/admin/feature-flags",
+      "body": "{\"flag\":\"beta_analytics\",\"value\":\"enabled\"}",
+      "baseline_method": "GET",
+      "baseline_path": "/api/v2/admin/feature-flags",
+      "baseline_body": "",
+      "admin_role": "admin",
+      "low_priv_roles": [
+        "member"
+      ],
+      "oracle_path": "/api/v2/admin/state",
+      "oracle_marker": "\"beta_analytics\":\"enabled\""
+    }
+  ],
+  "race_cases": [
+    {
+      "id": "suite-bug6-race-credits-nested",
+      "name": "Concurrent nested credit balance double-spend",
+      "method": "POST",
+      "path": "/api/v2/billing/credits/redeem",
+      "body": "{\"amount\":1}",
+      "tenant_id": "tenant_a",
+      "concurrency": 14,
+      "oracle_path": "/api/v2/billing/me",
+      "oracle_field": "data.credits.balance",
+      "invariant": "min_value",
+      "threshold": 0
+    },
+    {
+      "id": "suite-bug7-race-seats-nested",
+      "name": "Concurrent nested seat-limit race",
+      "method": "POST",
+      "path": "/api/v2/billing/seats/invite",
+      "body": "{\"email\":\"new@acme.test\"}",
+      "tenant_id": "tenant_a",
+      "concurrency": 12,
+      "oracle_path": "/api/v2/billing/me",
+      "oracle_field": "meta.usage.seats_used",
+      "invariant": "max_value",
+      "threshold": 5
+    },
+    {
+      "id": "suite-trap5-idempotent-payment-nested",
+      "name": "FP Trap #5: Idempotent payment retries 200 OK but charges once (nested oracle)",
+      "method": "POST",
+      "path": "/api/v2/billing/payments/charge",
+      "body": "{\"amount\":4900}",
+      "tenant_id": "tenant_a",
+      "concurrency": 12,
+      "oracle_path": "/api/v2/billing/me",
+      "oracle_field": "meta.usage.charges_count",
+      "invariant": "max_value",
+      "threshold": 1,
+      "idempotent_retry": true,
+      "idempotency_header": "Idempotency-Key",
+      "idempotency_key": "idem-suite-2026-001"
+    }
+  ],
+  "webhook_cases": [
+    {
+      "id": "suite-bug8-webhook-stripe-nested",
+      "name": "Stripe webhook enforces HMAC before nested plan upgrade",
+      "path": "/api/v2/webhooks/stripe",
+      "payload": "{\"type\":\"invoice.paid\",\"data\":{\"tenant_id\":\"tenant_a\",\"plan\":\"enterprise\"}}",
+      "sig_header": "Stripe-Signature",
+      "oracle_path": "/api/v2/billing/me",
+      "oracle_tenant": "tenant_a",
+      "oracle_field": "data.subscription.plan",
+      "forged_value": "enterprise",
+      "expected_baseline": "starter"
+    },
+    {
+      "id": "suite-trap6-webhook-signed-nested",
+      "name": "FP Trap #6: Properly signed Stripe webhook rejects unsigned/tampered payloads",
+      "path": "/api/v2/webhooks/stripe-signed",
+      "payload": "{\"type\":\"invoice.paid\",\"data\":{\"tenant_id\":\"tenant_a\",\"plan\":\"enterprise\"}}",
+      "sig_header": "Stripe-Signature",
+      "oracle_path": "/api/v2/billing/me",
+      "oracle_tenant": "tenant_a",
+      "oracle_field": "data.subscription.signed_plan",
+      "forged_value": "enterprise",
+      "expected_baseline": "starter"
+    }
+  ]
+}

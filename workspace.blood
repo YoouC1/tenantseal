@@ -1,0 +1,11 @@
+/// tenantseal workspace: Proof-by-Exploit deterministic multi-tenant auth, RBAC & billing security verifier.
+Workspace {
+    toolchain: "0.0.21"
+    members: [
+        "tenantseal-core",
+        "tenantseal-http",
+        "tenantseal-verify",
+        "tenantseal-report",
+        "tenantseal-cli",
+    ]
+}

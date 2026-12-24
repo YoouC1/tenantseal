@@ -1,0 +1,10 @@
+/// Deterministic Proof-by-Exploit verification suites: BOLA/IDOR, RBAC, Billing Race, and Stripe Webhook Signature Enforcement.
+Package {
+    name: "tenantseal-verify"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Scheduler, .Fs, .Process, .Random]
+    deps: [
+        Dep { name: "tenantseal-core", caps: [] }
+        Dep { name: "tenantseal-http", caps: [.Net, .Clock, .Scheduler, .Fs, .Process, .Random] }
+    ]
+}

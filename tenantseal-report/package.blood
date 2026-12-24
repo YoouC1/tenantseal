@@ -1,0 +1,9 @@
+/// Pure JSON, Markdown, and supplemental Vanta/Drata compliance report generator.
+Package {
+    name: "tenantseal-report"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "tenantseal-core", caps: [] }
+    ]
+}

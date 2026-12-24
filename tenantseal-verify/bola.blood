@@ -1,0 +1,304 @@
+namespace tenantseal_verify
+
+priv fn make_headers(auth_kind: str, header_name: str, token: str) -> Vec<tenantseal_core.HeaderKV> {
+    let hdrs: Vec<tenantseal_core.HeaderKV> = []
+    if tenantseal_core.build_auth_header(auth_kind, header_name, token) is .Some((k, v)) {
+        hdrs.push(tenantseal_core.HeaderKV { name: k, value: v })
+    }
+    hdrs
+}
+
+/// Runs one Cross-Tenant Isolation (BOLA/IDOR) case with baseline verification, canary/mutation proof, and replay confirmation.
+pub fn run_bola_case(
+    m: tenantseal_core.Manifest,
+    c: tenantseal_core.BolaCase,
+) -> (tenantseal_core.CaseRecord, Option<tenantseal_core.Finding>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.TlsRoots } {
+    let timer = std.time.Timer.start()
+    if c.is_public {
+        let url = tenantseal_http.join_url(m.base_url, tenantseal_core.replace_all(c.path, "{id}", c.resource_id), tenantseal_core.replace_all(c.query, "{id}", c.resource_id))
+        let resp = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+            method: c.method.clone(),
+            url: url,
+            headers: [],
+            body: "",
+        
+            insecure_tls: m.insecure_tls,
+            ca_pem_path: m.ca_pem_path.clone(),
+        })
+        if !resp.error.is_empty() {
+            return (
+                tenantseal_core.CaseRecord {
+                    case_id: c.id.clone(),
+                    suite: "bola",
+                    name: c.name.clone(),
+                    outcome: .Skipped,
+                    reason: "skipped_transport_error: ${resp.error}",
+                    elapsed_ms: timer.elapsed_ms(),
+                },
+                .None,
+            )
+        }
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "bola",
+                name: c.name.clone(),
+                outcome: .Passed,
+                reason: "intentionally_public_endpoint (HTTP ${resp.status}; no private tenant canary required)",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+
+    let owner_opt = tenantseal_core.find_tenant(m, c.owner_tenant)
+    let attacker_opt = tenantseal_core.find_tenant(m, c.attacker_tenant)
+    let owner = match owner_opt {
+        .Some(t) => t,
+        .None => {
+            return (
+                tenantseal_core.CaseRecord {
+                    case_id: c.id.clone(),
+                    suite: "bola",
+                    name: c.name.clone(),
+                    outcome: .Skipped,
+                    reason: "skipped_missing_owner_tenant: ${c.owner_tenant}",
+                    elapsed_ms: timer.elapsed_ms(),
+                },
+                .None,
+            )
+        }
+    }
+    let attacker = match attacker_opt {
+        .Some(t) => t,
+        .None => {
+            return (
+                tenantseal_core.CaseRecord {
+                    case_id: c.id.clone(),
+                    suite: "bola",
+                    name: c.name.clone(),
+                    outcome: .Skipped,
+                    reason: "skipped_missing_attacker_tenant: ${c.attacker_tenant}",
+                    elapsed_ms: timer.elapsed_ms(),
+                },
+                .None,
+            )
+        }
+    }
+
+    let canary: str = if !c.expected_canary.is_empty() { c.expected_canary.clone() } else { owner.canary.clone() }
+    let attack_path: str = tenantseal_core.replace_all(c.path, "{id}", c.resource_id)
+    let base_path: str = tenantseal_core.replace_all(c.baseline_path, "{id}", c.resource_id)
+    let q: str = tenantseal_core.replace_all(c.query, "{id}", c.resource_id)
+    let body: str = tenantseal_core.replace_all(c.body, "{id}", c.resource_id)
+    let base_body: str = tenantseal_core.replace_all(c.baseline_body, "{id}", c.resource_id)
+
+    let base_url_full: str = tenantseal_http.join_url(m.base_url, base_path, q)
+    let attack_url_full: str = tenantseal_http.join_url(m.base_url, attack_path, q)
+
+    let owner_hdrs = make_headers(owner.auth_kind, owner.header_name, owner.token)
+    let attacker_hdrs = make_headers(attacker.auth_kind, attacker.header_name, attacker.token)
+
+    // Step 1: Baseline check — verify Owner CAN access Owner's canary resource.
+    let base_resp = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+        method: c.baseline_method.clone(),
+        url: base_url_full.clone(),
+        headers: owner_hdrs.clone(),
+        body: base_body.clone(),
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    })
+    if !base_resp.error.is_empty() || base_resp.status < 200u64 || base_resp.status >= 300u64 {
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "bola",
+                name: c.name.clone(),
+                outcome: .Skipped,
+                reason: "skipped_baseline_failed: owner HTTP ${base_resp.status} (${base_resp.error})",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+    if !c.is_shared && !canary.is_empty() && !base_resp.body.contains(canary) {
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "bola",
+                name: c.name.clone(),
+                outcome: .Skipped,
+                reason: "skipped_baseline_failed: owner response did not contain expected canary",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+
+    // Step 2: Exploit check — Attacker requests Owner's resource.
+    let attack_req = tenantseal_http.HttpRequest {
+        method: c.method.clone(),
+        url: attack_url_full.clone(),
+        headers: attacker_hdrs.clone(),
+        body: body.clone(),
+    
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    }
+    let atk_resp = tenantseal_http.send_request(attack_req)
+    if !atk_resp.error.is_empty() {
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "bola",
+                name: c.name.clone(),
+                outcome: .Skipped,
+                reason: "skipped_transport_error: ${atk_resp.error}",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+
+    let is_write: bool = !c.mutation_marker.is_empty()
+    if !is_write {
+        // Read BOLA proof: Attacker response MUST contain Owner's exact canary.
+        // A 200 OK with empty [] or Tenant B's own data or shared template without canary is NOT a finding!
+        if !canary.is_empty() && atk_resp.body.contains(canary) {
+            // Step 3: Replay confirmation
+            let replay_resp = tenantseal_http.send_request(attack_req)
+            if replay_resp.body.contains(canary) {
+                let raw_curl = tenantseal_core.build_curl_command(c.method, attack_url_full, attacker_hdrs, body, false)
+                let red_curl = tenantseal_core.build_curl_command(c.method, attack_url_full, attacker_hdrs, body, true)
+                let finding = tenantseal_core.Finding {
+                    id: "FIND-${c.id}",
+                    suite: "bola",
+                    severity: "CRITICAL",
+                    title: "Cross-Tenant Read Leak (BOLA/IDOR): ${c.name}",
+                    case_id: c.id.clone(),
+                    endpoint: attack_path,
+                    method: c.method.clone(),
+                    proof_summary: "Attacker '${attacker.id}' received owner '${owner.id}' private canary '$canary' (confirmed on replay).",
+                    replay_confirmed: true,
+                    baseline_status: base_resp.status,
+                    exploit_status: atk_resp.status,
+                    curl_poc: raw_curl,
+                    curl_poc_redacted: red_curl,
+                    evidence_excerpt: tenantseal_core.truncate_excerpt(atk_resp.body, 220u64),
+                    soc2_controls: ["CC6.1", "CC6.3"],
+                }
+                return (
+                    tenantseal_core.CaseRecord {
+                        case_id: c.id.clone(),
+                        suite: "bola",
+                        name: c.name.clone(),
+                        outcome: .Vulnerable,
+                        reason: "confirmed_cross_tenant_canary_leak (HTTP ${atk_resp.status}, replay verified)",
+                        elapsed_ms: timer.elapsed_ms(),
+                    },
+                    .Some(finding),
+                )
+            }
+        }
+        return (
+            tenantseal_core.CaseRecord {
+                case_id: c.id.clone(),
+                suite: "bola",
+                name: c.name.clone(),
+                outcome: .Passed,
+                reason: "isolated: attacker HTTP ${atk_resp.status} did not contain owner canary",
+                elapsed_ms: timer.elapsed_ms(),
+            },
+            .None,
+        )
+    }
+
+    // Write / Delete BOLA proof: verify via subsequent Owner state-check!
+    let post_resp = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+        method: c.baseline_method.clone(),
+        url: base_url_full.clone(),
+        headers: owner_hdrs.clone(),
+        body: "",
+    
+        insecure_tls: m.insecure_tls,
+        ca_pem_path: m.ca_pem_path.clone(),
+    })
+    let mutated: bool = if c.mutation_marker == "__DELETED__" {
+        post_resp.status == 404u64 || (!canary.is_empty() && !post_resp.body.contains(canary))
+    } else {
+        post_resp.body.contains(c.mutation_marker)
+    }
+
+    if mutated {
+        // Replay confirmation: re-check state consistency (and re-run write if non-destructive)
+        let replay_ok: bool = if c.mutation_marker == "__DELETED__" {
+            let recheck = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+                method: c.baseline_method.clone(),
+                url: base_url_full.clone(),
+                headers: owner_hdrs,
+                body: "",
+            
+                insecure_tls: m.insecure_tls,
+                ca_pem_path: m.ca_pem_path.clone(),
+            })
+            recheck.status == 404u64 || (!canary.is_empty() && !recheck.body.contains(canary))
+        } else {
+            let _ = tenantseal_http.send_request(attack_req)
+            let recheck = tenantseal_http.send_request(tenantseal_http.HttpRequest {
+                method: c.baseline_method.clone(),
+                url: base_url_full.clone(),
+                headers: owner_hdrs,
+                body: "",
+            
+                insecure_tls: m.insecure_tls,
+                ca_pem_path: m.ca_pem_path.clone(),
+            })
+            recheck.body.contains(c.mutation_marker)
+        }
+
+        if replay_ok {
+            let raw_curl = tenantseal_core.build_curl_command(c.method, attack_url_full, attacker_hdrs, body, false)
+            let red_curl = tenantseal_core.build_curl_command(c.method, attack_url_full, attacker_hdrs, body, true)
+            let finding = tenantseal_core.Finding {
+                id: "FIND-${c.id}",
+                suite: "bola",
+                severity: "CRITICAL",
+                title: "Cross-Tenant Write/Delete Mutation (BOLA/IDOR): ${c.name}",
+                case_id: c.id.clone(),
+                endpoint: attack_path,
+                method: c.method.clone(),
+                proof_summary: "Attacker '${attacker.id}' mutated/deleted owner '${owner.id}' resource; owner state-check shifted from HTTP ${base_resp.status} to HTTP ${post_resp.status} (marker: ${c.mutation_marker}).",
+                replay_confirmed: true,
+                baseline_status: base_resp.status,
+                exploit_status: atk_resp.status,
+                curl_poc: raw_curl,
+                curl_poc_redacted: red_curl,
+                evidence_excerpt: tenantseal_core.truncate_excerpt(post_resp.body, 220u64),
+                soc2_controls: ["CC6.1", "CC6.3", "CC8.1"],
+            }
+            return (
+                tenantseal_core.CaseRecord {
+                    case_id: c.id.clone(),
+                    suite: "bola",
+                    name: c.name.clone(),
+                    outcome: .Vulnerable,
+                    reason: "confirmed_cross_tenant_state_mutation (attacker HTTP ${atk_resp.status}, owner post HTTP ${post_resp.status})",
+                    elapsed_ms: timer.elapsed_ms(),
+                },
+                .Some(finding),
+            )
+        }
+    }
+
+    (
+        tenantseal_core.CaseRecord {
+            case_id: c.id.clone(),
+            suite: "bola",
+            name: c.name.clone(),
+            outcome: .Passed,
+            reason: "isolated: owner resource unchanged after attacker HTTP ${atk_resp.status}",
+            elapsed_ms: timer.elapsed_ms(),
+        },
+        .None,
+    )
+}

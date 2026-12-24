@@ -1,0 +1,67 @@
+namespace tenantseal_core
+
+@derive(Copy, Eq)
+pub enum CaseOutcome {
+    Passed,
+    Vulnerable,
+    Skipped,
+}
+
+pub fn outcome_str(o: CaseOutcome) -> str {
+    match o {
+        .Passed => "passed",
+        .Vulnerable => "vulnerable",
+        .Skipped => "skipped",
+    }
+}
+
+pub struct CaseRecord {
+    pub case_id: str,
+    pub suite: str,
+    pub name: str,
+    pub outcome: CaseOutcome,
+    pub reason: str,
+    pub elapsed_ms: u64,
+}
+
+pub struct Finding {
+    pub id: str,
+    pub suite: str,
+    pub severity: str,
+    pub title: str,
+    pub case_id: str,
+    pub endpoint: str,
+    pub method: str,
+    pub proof_summary: str,
+    pub replay_confirmed: bool,
+    pub baseline_status: u64,
+    pub exploit_status: u64,
+    pub curl_poc: str,
+    pub curl_poc_redacted: str,
+    pub evidence_excerpt: str,
+    pub soc2_controls: Vec<str>,
+}
+
+pub struct AuditReport {
+    pub tool_version: str,
+    pub target_name: str,
+    pub base_url: str,
+    pub timestamp_unix_s: i64,
+    pub total_cases: u64,
+    pub tested: u64,
+    pub passed: u64,
+    pub vulnerable: u64,
+    pub skipped: u64,
+    pub records: Vec<CaseRecord>,
+    pub findings: Vec<Finding>,
+}
+
+pub fn truncate_excerpt(s: str, max_len: u64) -> str {
+    if s.len() <= max_len {
+        return s.clone()
+    }
+    let cut: u64 = s.floor_char_boundary(max_len)
+    let out: str = s[0u64..cut].clone()
+    out.push("...")
+    out
+}
